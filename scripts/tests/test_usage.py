@@ -205,6 +205,30 @@ def test_tampered_usage_member_is_rejected(home, tmp_path):
         KG.read_package(tampered)
 
 
+@pytest.mark.parametrize(
+    "entry", [None, {"rows": "1", "since": DAY, "generation": 0}, {"rows": 1}]
+)
+def test_invalid_manifest_usage_entry_is_rejected(home, tmp_path, entry):
+    # Regression: the entry check lost its caller when usage reading was streamed.
+    with KG("g") as graph:
+        graph.record_use(hits=[("Chunk", "c1")])
+        graph.export_package(tmp_path / "p.graph-skill-db")
+    bad = tmp_path / "bad.graph-skill-db"
+    with (
+        zipfile.ZipFile(tmp_path / "p.graph-skill-db") as src,
+        zipfile.ZipFile(bad, "w") as dst,
+    ):
+        for item in src.infolist():
+            data = src.read(item.filename)
+            if item.filename == "manifest.json":
+                manifest = json.loads(data)
+                manifest["usage"] = entry
+                data = json.dumps(manifest).encode()
+            dst.writestr(item, data)
+    with pytest.raises(GraphValidationError, match="manifest usage entry"):
+        KG.check_package(bad)
+
+
 def test_dry_run_and_replace_imports(home, tmp_path):
     with KG("g") as graph:
         graph.record_use(hits=[("Chunk", "c1")])

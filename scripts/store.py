@@ -614,6 +614,8 @@ def _package_header(archive: zipfile.ZipFile, path: Path, max_bytes: int):
             f"{USAGE_MEMBER} and the manifest usage entry must come together "
             "in a version 4 package"
         )
+    if has_usage:
+        _check_usage_entry(manifest["usage"])
     if version >= 2:
         members = {"nodes.jsonl", "edges.jsonl"} | (
             {USAGE_MEMBER} if has_usage else set()
