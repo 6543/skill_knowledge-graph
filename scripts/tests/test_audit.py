@@ -237,7 +237,7 @@ def _fault(monkeypatch, kg, attribute):
 
 
 @pytest.mark.parametrize(
-    "attribute,replace", [("_quads", True), ("_record_quads", False)]
+    "attribute,replace", [("_record_quads", True), ("_record_quads", False)]
 )
 def test_interrupted_rdf_update_recovers_on_reopen(kg, monkeypatch, attribute, replace):
     """Both index paths must be recoverable: the bulk rebuild a replacement uses

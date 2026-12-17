@@ -308,3 +308,99 @@ def test_cli_show_and_find_agree_that_props_hold_stored_properties_only(
     assert shown["id"] == found["id"] == "lesson:pin-images"
     assert "id" not in shown["props"]
     assert shown["props"] == found["props"]
+
+
+# ------------------------------------------------- pinned and often-used notes
+
+
+def lessons(count, start=1):
+    return [
+        {
+            "label": "Lesson",
+            "id": f"lesson:{i:02}",
+            "props": {"statement": f"lesson number {i}", "observed": f"2026-10-{i:02}"},
+        }
+        for i in range(start, start + count)
+    ]
+
+
+def test_pinned_note_stays_in_brief_when_newer_notes_push_it_out(kg):
+    kg.pin([("Lesson", "lesson:pin-digests")])
+    kg.load(lessons(15), [])
+    brief = kg.brief(per_label=10)
+    assert [(item["label"], item["id"]) for item in brief["pinned"]] == [
+        ("Lesson", "lesson:pin-digests")
+    ]
+    newest = [item["id"] for item in brief["memory"]["Lesson"]["items"]]
+    assert len(newest) == 10 and "lesson:pin-digests" not in newest
+    assert newest[0] == "lesson:15"
+    assert brief["memory"]["Lesson"]["count"] == 16
+
+
+def test_unpin_returns_a_note_to_the_newest_first_list(kg):
+    kg.pin([("Lesson", "lesson:pin-digests")])
+    kg.pin([("Lesson", "lesson:pin-digests")], pinned=False)
+    brief = kg.brief()
+    assert brief["pinned"] == []
+    assert "lesson:pin-digests" in [i["id"] for i in brief["memory"]["Lesson"]["items"]]
+
+
+def test_pin_unknown_node_fails_and_suggests(kg):
+    with pytest.raises(GraphValidationError, match="lesson:pin-digests"):
+        kg.pin([("Lesson", "lesson:pin")])
+
+
+def test_a_pin_survives_merging_a_package_where_the_note_is_unpinned(
+    kg, tmp_path, monkeypatch
+):
+    with KG("fork", create=True) as fork:
+        fork.load([LESSON], [])
+        fork.pin([("Lesson", LESSON["id"])], pinned=False)
+        package = fork.export_package(tmp_path / "fork.graph-skill-db")["package"]
+    kg.pin([("Lesson", LESSON["id"])])
+    kg.import_package(package)
+    assert kg.props("Lesson", LESSON["id"])["pinned"] is True
+
+
+def test_often_used_older_notes_are_listed_beside_the_newest(kg):
+    kg.track_usage = True
+    kg.load(lessons(15), [])
+    kg.record_use(reads=[("Lesson", "lesson:02")] * 3, hits=[("Lesson", "lesson:01")])
+    kg._flush_usage()
+    group = kg.brief(per_label=5, used=3)["memory"]["Lesson"]
+    newest = [item["id"] for item in group["items"]]
+    assert newest == ["lesson:15", "lesson:14", "lesson:13", "lesson:12", "lesson:11"]
+    used = group["used"]
+    assert [item["id"] for item in used] == ["lesson:02", "lesson:01"]
+    assert used[0]["reads"] == 3 and used[1]["hits"] == 1
+
+
+def test_cli_brief_does_not_count_its_own_listing_as_use(tmp_path, monkeypatch):
+    monkeypatch.setenv("KG_HOME", str(tmp_path / "db"))
+    run("note", "cli", "--text", "Always verify patches", "--id", "lesson:verify")
+    for _ in range(3):
+        run("brief", "cli")
+    with KG("cli") as graph:
+        assert graph.usage_rows() == []
+
+
+def test_cli_note_pin_and_pin_commands(tmp_path, monkeypatch):
+    monkeypatch.setenv("KG_HOME", str(tmp_path / "db"))
+    run("note", "cli", "--text", "Old but vital", "--id", "lesson:vital", "--pin")
+    run(
+        "note",
+        "cli",
+        "--text",
+        "Later",
+        "--id",
+        "convention:later",
+        "--label",
+        "Convention",
+    )
+    assert [i["id"] for i in run("brief", "cli")["pinned"]] == ["lesson:vital"]
+    run("pin", "cli", "--node", "Convention:convention:later")
+    assert len(run("brief", "cli")["pinned"]) == 2
+    run("unpin", "cli", "--node", "Lesson:lesson:vital")
+    assert [i["id"] for i in run("brief", "cli")["pinned"]] == ["convention:later"]
+    result = run("pin", "cli", "--node", "Lesson:lesson:vit", check=False)
+    assert result.returncode == 2 and "lesson:vital" in result.stderr

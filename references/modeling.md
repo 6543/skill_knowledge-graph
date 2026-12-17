@@ -206,6 +206,7 @@ Knowledge that should change what a later session does gets its own node, with a
 - **Link evidence** with `SUPPORTED_BY` to the chunk, commit, or document it rests on, and **link the subject** with `ABOUT` (a `Skill`, `Repository`, `Tool`, domain node). A lesson without evidence is a rumour on the next read.
 - **IDs are `label:slug`**, stable and readable (`lesson:verify-in-detached-worktree`). Do not put dates in IDs; the `observed` prop and the `session-<date>` source carry time.
 - **Supersede instead of rewriting** when a lesson turns out wrong: note the corrected one under a new ID and link `SUPERSEDES` to the old one, so the history of why stays queryable.
+- **Pin the few notes every session needs** (`pinned: true`, via `note --pin` or `pin`): `brief` lists them first, however many newer notes follow. A good pin is a standing rule or one `Convention`/`Finding` that summarizes what to read, linked with `ABOUT` to the notes it covers. When a pinned lesson is superseded, unpin the old one and pin its replacement.
 - **Keep memory separate from evidence.** A session source such as `session-2026-09-30` owns its notes. `load --source` on a corpus never touches them, and `drop-source` on a session removes exactly that session's notes.
 
 `note` writes these records in one step; hand-written JSONL works the same way.

@@ -66,6 +66,22 @@ IMPORT_BATCH_BYTES = 64 * 1024 * 1024
 CONFLICTS_KEPT = 1000
 STAGING_INFIX = ".import-"
 FAILED_INFIX = ".failed-"
+SCAN_INFIX = ".scan-"
+# A streamed import's resume state: `.<graph>.resume.json` in KG_HOME.
+RESUME_SUFFIX = ".resume.json"
+RESUME_FORMAT = 1
+# Committed steps of the full-text and RDF rebuilds: small enough to resume
+# after a kill, large enough to stay fast. A whole-graph RDF bulk load peaked
+# at twice the memory of these steps and could not resume.
+FTS_CHUNK_ROWS = 20_000
+RDF_CHUNK_RECORDS = 50_000
+# Seconds between progress lines inside one phase.
+PROGRESS_EVERY = 2.0
+# Cautious throughputs for single-step phases, to judge whether one still fits
+# a time budget before starting it.
+VACUUM_BYTES_PER_SECOND = 20 * 1024 * 1024
+CHECK_BYTES_PER_SECOND = 50 * 1024 * 1024
+COPY_BYTES_PER_SECOND = 50 * 1024 * 1024
 # Written to a staged graph's rdf_revision before its files are moved into
 # place: if the move is cut short, the next open rebuilds the RDF index.
 SWAP_PENDING = "swap-pending"
@@ -367,6 +383,21 @@ def _merge_set_prop(kind, record, prop, current, value):
     ):
         return None
     return sorted({item for v in lists for item in v})
+
+
+# `pinned: true` keeps a note in every `brief`, however many newer notes follow.
+PIN_PROP = "pinned"
+
+
+def _merge_pin(prop, current, value):
+    """A pin set on either side survives a merge; None means normal rules.
+
+    Only an explicit correction (`on_conflict="incoming"`, as `unpin` does)
+    clears it, so merging a fork never silently drops a note from `brief`.
+    """
+    if prop == PIN_PROP and type(current) is bool and type(value) is bool:
+        return current or value
+    return None
 
 
 def resolve_blobs(
@@ -672,25 +703,34 @@ class _PackageStream:
             for _ in self.lines(name):
                 pass
 
-    def _parsed(self, name: str):
-        """Yield (record, raw line size) for every nonblank line."""
+    def _parsed(self, name: str, skip: int = 0):
+        """Yield (record, raw line size) for every nonblank line.
+
+        The first `skip` records are read and hashed but not parsed: a resumed
+        pass continues after them and still checks the member's digest.
+        """
         for number, line in self.lines(name):
             text = line.decode("utf-8")
             if not text.strip():
+                continue
+            if skip:
+                skip -= 1
                 continue
             try:
                 yield strict_json(text), len(line)
             except ValueError as exc:
                 raise GraphValidationError(f"{name}:{number}: {exc}") from exc
 
-    def records(self, name: str):
-        return (record for record, _size in self._parsed(name))
+    def records(self, name: str, skip: int = 0):
+        return (record for record, _size in self._parsed(name, skip))
 
-    def batches(self, name: str, records: int, max_bytes: int | None = None):
+    def batches(
+        self, name: str, records: int, max_bytes: int | None = None, skip: int = 0
+    ):
         """Lists of records, each ending at `records` items or `max_bytes` raw bytes."""
         max_bytes = IMPORT_BATCH_BYTES if max_bytes is None else max_bytes
         batch, used = [], 0
-        for record, size in self._parsed(name):
+        for record, size in self._parsed(name, skip):
             batch.append(record)
             used += size
             if len(batch) >= records or used >= max_bytes:
@@ -720,20 +760,27 @@ class _PackageIndex:
     """The keys of a streamed package, kept in a scratch database, not in memory.
 
     Duplicate and endpoint checks need every key seen so far; for a package of
-    millions of records those keys alone outgrow a modest machine.
+    millions of records those keys alone outgrow a modest machine. A `durable`
+    index belongs to a resumable import: it keeps a rollback journal, so a
+    killed scan leaves the last committed state, and it can be reopened.
     """
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, durable: bool = False):
         self.db = sqlite3.connect(path)
         self.db.executescript(
-            """
-            PRAGMA journal_mode=OFF;
+            f"""
+            PRAGMA journal_mode={"DELETE" if durable else "OFF"};
             PRAGMA synchronous=OFF;
-            CREATE TABLE nodes(
+            CREATE TABLE IF NOT EXISTS nodes(
                 key TEXT PRIMARY KEY, digest BLOB NOT NULL, memory INTEGER NOT NULL
             ) WITHOUT ROWID;
-            CREATE TABLE edges(key TEXT PRIMARY KEY, digest BLOB NOT NULL) WITHOUT ROWID;
-            CREATE TABLE reached(key TEXT PRIMARY KEY) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS edges(
+                key TEXT PRIMARY KEY, digest BLOB NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS reached(key TEXT PRIMARY KEY) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS state(
+                name TEXT PRIMARY KEY, value TEXT NOT NULL
+            ) WITHOUT ROWID;
             """
         )
 
@@ -770,23 +817,61 @@ class _PackageIndex:
     def count(self, sql: str) -> int:
         return self.db.execute(sql).fetchone()[0]
 
+    def saved(self) -> dict | None:
+        row = self.db.execute("SELECT value FROM state WHERE name='scan'").fetchone()
+        return json.loads(row[0]) if row else None
 
-def _validate_stream(package, index, memory_only=False, collect=False):
+    def save(self, state: dict) -> None:
+        """Commit the keys added so far together with the scan state."""
+        self.db.execute(
+            "INSERT OR REPLACE INTO state VALUES ('scan', ?)", (json.dumps(state),)
+        )
+        self.db.commit()
+
+
+class _Validator:
     """Every package check, one record at a time against a key index on disk.
 
-    Returns record counts; with `memory_only`, also fills the index with the
-    nodes the selected edges reach. With `collect`, the parsed records come
-    back too, under "records" as (nodes, edges, usage rows).
+    Its counters can be saved and restored, so a resumable scan continues
+    after the last committed record instead of starting over.
     """
-    manifest = package.manifest
-    labels, rels, sources = Counter(), Counter(), set()
-    nodes = edges = selected_edges = 0
-    kept = ([], [], []) if collect else None
-    for node in package.records("nodes.jsonl"):
-        if collect:
-            kept[0].append(node)
-        label, identifier, props = _validate_node(nodes, node)
-        if not index.add(
+
+    MEMBERS = ("nodes.jsonl", "edges.jsonl", USAGE_MEMBER)
+
+    def __init__(self, package, index, memory_only=False, collect=False, state=None):
+        self.package, self.index, self.memory_only = package, index, memory_only
+        state = state or {}
+        self.verified = state.get("verified", False)
+        self.member = state.get("member", 0)  # position in MEMBERS
+        self.done = state.get("done", 0)  # records of that member already checked
+        self.nodes = state.get("nodes", 0)
+        self.edges = state.get("edges", 0)
+        self.selected_edges = state.get("selected_edges", 0)
+        self.usage_rows = state.get("usage_rows", 0)
+        self.labels = Counter(state.get("labels", {}))
+        self.rels = Counter(state.get("rels", {}))
+        self.sources = set(state.get("sources", ()))
+        self.kept = ([], [], []) if collect else None
+
+    def state(self) -> dict:
+        return {
+            "verified": self.verified,
+            "member": self.member,
+            "done": self.done,
+            "nodes": self.nodes,
+            "edges": self.edges,
+            "selected_edges": self.selected_edges,
+            "usage_rows": self.usage_rows,
+            "labels": dict(self.labels),
+            "rels": dict(self.rels),
+            "sources": sorted(self.sources),
+        }
+
+    def node(self, node) -> None:
+        if self.kept is not None:
+            self.kept[0].append(node)
+        label, identifier, props = _validate_node(self.nodes, node)
+        if not self.index.add(
             "nodes",
             _node_key(label, identifier),
             _props_digest(props),
@@ -795,54 +880,128 @@ def _validate_stream(package, index, memory_only=False, collect=False):
             raise GraphValidationError(
                 f"conflicting duplicate node {label}:{identifier}"
             )
-        labels[label] += 1
+        self.labels[label] += 1
         if label == "Source":
-            sources.add(identifier)
-        sources |= KG._owners({"props": props})
-        nodes += 1
-    for edge in package.records("edges.jsonl"):
-        if collect:
-            kept[1].append(edge)
-        identity, props = _validate_edge(edges, edge)
-        if not index.add("edges", _CANONICAL(identity), _props_digest(props)):
+            self.sources.add(identifier)
+        self.sources |= KG._owners({"props": props})
+        self.nodes += 1
+
+    def edge(self, edge) -> None:
+        if self.kept is not None:
+            self.kept[1].append(edge)
+        identity, props = _validate_edge(self.edges, edge)
+        if not self.index.add("edges", _CANONICAL(identity), _props_digest(props)):
             raise GraphValidationError(f"conflicting duplicate edge {identity}")
         ends = (_node_key(*identity[1:3]), _node_key(*identity[3:5]))
-        flags = [index.memory(key) for key in ends]
+        flags = [self.index.memory(key) for key in ends]
         for role, flag in zip(("source", "destination"), flags, strict=True):
             if flag is None:
-                raise _missing_endpoint(edges, identity, role)
-        if memory_only and any(flags):
-            selected_edges += 1
+                raise _missing_endpoint(self.edges, identity, role)
+        if self.memory_only and any(flags):
+            self.selected_edges += 1
             for key, flag in zip(ends, flags, strict=True):
                 if not flag:
-                    index.reach(key)
-        rels[identity[0]] += 1
-        edges += 1
-    counts = manifest["counts"]
-    if nodes != counts["nodes"] or edges != counts["edges"]:
-        raise GraphValidationError("manifest record count mismatch")
-    if manifest["version"] >= 2 and manifest.get("sources") != sorted(sources):
-        raise GraphValidationError("manifest sources mismatch")
-    for field, actual in (("labels", labels), ("rels", rels)):
-        if field in manifest and manifest[field] != dict(actual):
-            raise GraphValidationError(f"manifest {field} mismatch")
-    usage_rows = 0
+                    self.index.reach(key)
+        self.rels[identity[0]] += 1
+        self.edges += 1
+
+    def usage(self, row) -> None:
+        _check_usage_row(row)
+        self.usage_rows += 1
+        if self.kept is not None:
+            self.kept[2].append(row)
+
+    def check_records(self) -> None:
+        """Compare node and edge counts with the manifest, once both are read."""
+        manifest = self.package.manifest
+        counts = manifest["counts"]
+        if self.nodes != counts["nodes"] or self.edges != counts["edges"]:
+            raise GraphValidationError("manifest record count mismatch")
+        if manifest["version"] >= 2 and manifest.get("sources") != sorted(self.sources):
+            raise GraphValidationError("manifest sources mismatch")
+        for field, actual in (("labels", self.labels), ("rels", self.rels)):
+            if field in manifest and manifest[field] != dict(actual):
+                raise GraphValidationError(f"manifest {field} mismatch")
+
+    def check_usage(self) -> None:
+        if (
+            self.package.has_usage
+            and self.usage_rows != self.package.manifest["usage"]["rows"]
+        ):
+            raise GraphValidationError(f"{USAGE_MEMBER}: row count mismatch")
+
+    def handler(self, position: int):
+        return (self.node, self.edge, self.usage)[position]
+
+    def result(self) -> dict:
+        return {
+            "nodes": self.nodes,
+            "edges": self.edges,
+            "selected_edges": self.selected_edges,
+            "usage_rows": self.usage_rows,
+            "records": self.kept,
+        }
+
+
+def _validate_stream(package, index, memory_only=False, collect=False):
+    """Every package check, one record at a time against a key index on disk.
+
+    Returns record counts; with `memory_only`, also fills the index with the
+    nodes the selected edges reach. With `collect`, the parsed records come
+    back too, under "records" as (nodes, edges, usage rows).
+    """
+    validator = _Validator(package, index, memory_only, collect)
+    for position in (0, 1):
+        for record in package.records(_Validator.MEMBERS[position]):
+            validator.handler(position)(record)
+    validator.check_records()
     if package.has_usage:
         for row in package.records(USAGE_MEMBER):
-            _check_usage_row(row)
-            usage_rows += 1
-            if collect:
-                kept[2].append(row)
-        if usage_rows != manifest["usage"]["rows"]:
-            raise GraphValidationError(f"{USAGE_MEMBER}: row count mismatch")
+            validator.usage(row)
+        validator.check_usage()
     index.db.commit()
-    return {
-        "nodes": nodes,
-        "edges": edges,
-        "selected_edges": selected_edges,
-        "usage_rows": usage_rows,
-        "records": kept,
-    }
+    return validator.result()
+
+
+def _scan_resumable(package, index, memory_only, batch, clock) -> dict:
+    """`_validate_stream` in committed steps of `batch` records under `clock`.
+
+    The checksum pass and every step commit their state to the durable index,
+    so a scan that ran out of time or was killed resumes after its last step.
+    """
+    validator = _Validator(package, index, memory_only, state=index.saved())
+    counts = package.manifest["counts"]
+    rows = package.manifest["usage"]["rows"] if package.has_usage else 0
+    total = counts["nodes"] + counts["edges"] + rows
+    done = validator.nodes + validator.edges + validator.usage_rows
+    clock.begin("scan", total, done)
+    if not validator.verified:
+        with clock.unit():
+            package.verify()
+            validator.verified = True
+            index.save(validator.state())
+    members = 3 if package.has_usage else 2
+    while validator.member < members:
+        position = validator.member
+        name = _Validator.MEMBERS[position]
+        handle = validator.handler(position)
+        for records in package.batches(name, batch, skip=validator.done):
+            with clock.unit():
+                for record in records:
+                    handle(record)
+                validator.done += len(records)
+                index.save(validator.state())
+            done += len(records)
+            clock.advance(done)
+        if position == 1:
+            validator.check_records()
+        elif position == 2:
+            validator.check_usage()
+        validator.member += 1
+        validator.done = 0
+        index.save(validator.state())
+    clock.finish()
+    return validator.result()
 
 
 @contextlib.contextmanager
@@ -887,6 +1046,108 @@ class _Conflicts:
         self.total += 1
         if len(self.kept) < self.keep:
             self.kept.append(conflict)
+
+    def state(self) -> dict:
+        return {"kept": [list(c) for c in self.kept], "total": self.total}
+
+    def restore(self, state: dict | None) -> None:
+        if state:
+            self.kept = [tuple(c) for c in state["kept"]]
+            self.total = state["total"]
+
+
+class _OutOfTime(BaseException):
+    """The time budget ends before the next resumable step.
+
+    A BaseException, like the kill it stands in for: cleanup that undoes a
+    failed import must keep a stopped one's committed steps.
+    """
+
+    def __init__(self, report: dict):
+        super().__init__(report["phase"])
+        self.report = report
+
+
+class _Clock:
+    """Time budget and progress lines for one import run.
+
+    `unit` wraps one resumable step. With a budget, a step starts only while
+    the time left still fits an estimate of it (the longest step seen in its
+    phase, else in any phase), and the first step of a run always starts, so
+    every run makes progress even when one step outlasts the budget.
+    """
+
+    def __init__(self, graph: str, budget: float | None = None, emit=None):
+        if budget is not None and (
+            isinstance(budget, bool)
+            or not isinstance(budget, (int, float))
+            or not math.isfinite(budget)
+            or budget < 0
+        ):
+            raise GraphValidationError("time budget must be a nonnegative number")
+        self.graph, self.budget, self.emit = graph, budget, emit
+        self.start = time.monotonic()
+        self.steps = 0
+        self.longest: dict[str, float] = {}
+        self.phase, self.done, self.total = None, 0, 0
+        self.phase_start, self.phase_done, self.last = self.start, 0, 0.0
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self.start
+
+    def begin(self, phase: str, total: int, done: int = 0) -> None:
+        self.phase, self.total, self.done = phase, total, done
+        self.phase_start, self.phase_done = time.monotonic(), done
+        self._emit(force=True)
+
+    def advance(self, done: int) -> None:
+        self.done = min(done, self.total)
+        self._emit()
+
+    def finish(self) -> None:
+        self.done = self.total
+        self._emit(force=True)
+
+    @contextlib.contextmanager
+    def unit(self, estimate: float | None = None):
+        if self.budget is not None and self.steps:
+            if estimate is None:
+                estimate = self.longest.get(
+                    self.phase, max(self.longest.values(), default=0.0)
+                )
+            if self.elapsed() + estimate > self.budget:
+                raise _OutOfTime(self.report())
+        began = time.monotonic()
+        yield
+        took = time.monotonic() - began
+        self.longest[self.phase] = max(self.longest.get(self.phase, 0.0), took)
+        self.steps += 1
+
+    def report(self) -> dict:
+        return {
+            "progress": "import",
+            "graph": self.graph,
+            "phase": self.phase,
+            "done": self.done,
+            "total": self.total,
+            "elapsed_s": round(self.elapsed(), 1),
+        }
+
+    def _emit(self, force: bool = False) -> None:
+        if self.emit is None:
+            return
+        now = time.monotonic()
+        if not force and now - self.last < PROGRESS_EVERY:
+            return
+        self.last = now
+        event = self.report()
+        moved, spent = self.done - self.phase_done, now - self.phase_start
+        event["eta_s"] = (
+            round((self.total - self.done) * spent / moved, 1)
+            if moved > 0 and self.done < self.total
+            else None
+        )
+        self.emit(event)
 
 
 SQLITE_CORRUPT, SQLITE_NOTADB = 11, 26
@@ -1489,7 +1750,13 @@ class _DryRun(Exception):
 
 
 class KG:
-    def __init__(self, name: str, ns: str | None = None, create: bool = False):
+    def __init__(
+        self,
+        name: str,
+        ns: str | None = None,
+        create: bool = False,
+        clock: _Clock | None = None,
+    ):
         if not isinstance(name, str) or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name
         ):
@@ -1514,6 +1781,8 @@ class KG:
         self.track_usage = os.environ.get("KG_USAGE", "1") != "0"
         self._usage_buffer: dict[int, list[int]] = {}
         self._iri_cache: dict[tuple[str, str], ox.NamedNode] = {}
+        # A streamed import's clock, for steps reached through hooks tests patch.
+        self._clock = clock
         try:
             stamp = self._state_stamp()
             if stamp is not None and not self.content_path.exists():
@@ -1585,7 +1854,7 @@ class KG:
             if not rdf_existed:
                 with self.content:
                     self._set_meta("rdf_revision", "0")
-            self._ensure_rdf()
+            self._ensure_rdf(clock)
         except BaseException:
             self.close()
             raise
@@ -2613,18 +2882,74 @@ class KG:
     def _records(self, kind):
         return map(self._hydrate, self._records_raw(kind))
 
-    def _ensure_rdf(self):
+    def _ensure_rdf(self, clock: _Clock | None = None):
+        """Rebuild the RDF index from SQLite unless it reflects the revision.
+
+        SQLite records are authoritative. The rebuild bulk-loads
+        RDF_CHUNK_RECORDS records per step, in key order, and commits a cursor
+        to SQLite after each step: an interrupted rebuild resumes there on the
+        next open, before a query can observe it. Adding a quad twice is
+        harmless, so a step cut short is simply repeated.
+        """
         revision = self._meta("revision")
         if self._meta("rdf_revision") == revision:
             return
-        # SQLite records are authoritative. An interrupted RDF rebuild is retried
-        # on reopen before a query can observe it.
-        self.store.clear()
-        self.store.bulk_extend(self._quads())
+        clock = clock or _Clock(self.name)
+        cursor = json.loads(self._meta("rdf_cursor") or "null")
+        if not cursor or cursor.get("revision") != revision:
+            self.store.clear()
+            self.store.flush()
+            cursor = {"revision": revision, "kind": "node", "key": ""}
+            with self.content:
+                self._set_meta("rdf_cursor", json.dumps(cursor))
+        count = "SELECT COUNT(*) FROM records WHERE kind=? AND key<=?"
+        done = self.content.execute(count, ("node", cursor["key"])).fetchone()[0]
+        if cursor["kind"] == "edge":
+            done = self.content.execute(
+                "SELECT COUNT(*) FROM records WHERE kind='node'"
+            ).fetchone()[0]
+            done += self.content.execute(count, ("edge", cursor["key"])).fetchone()[0]
+        total = self.content.execute("SELECT COUNT(*) FROM records").fetchone()[0]
+        clock.begin("rdf", total, done)
+        for kind in ("node", "edge"):
+            if kind == "node" and cursor["kind"] == "edge":
+                continue
+            last = cursor["key"] if cursor["kind"] == kind else ""
+            while True:
+                rows = self.content.execute(
+                    "SELECT key, value FROM records WHERE kind=? AND key>? "
+                    "ORDER BY key LIMIT ?",
+                    (kind, last, RDF_CHUNK_RECORDS),
+                ).fetchall()
+                if not rows:
+                    break
+                with clock.unit():
+                    self._rdf_chunk(kind, rows)
+                    last = rows[-1][0]
+                    with self.content:
+                        self._set_meta(
+                            "rdf_cursor",
+                            json.dumps(
+                                {"revision": revision, "kind": kind, "key": last}
+                            ),
+                        )
+                done += len(rows)
+                clock.advance(done)
         self._stamp_state(revision)
         self.store.flush()
         with self.content:
             self._set_meta("rdf_revision", revision)
+            self.content.execute("DELETE FROM metadata WHERE key='rdf_cursor'")
+        clock.finish()
+
+    def _rdf_chunk(self, kind: str, rows) -> None:
+        """Bulk-load the quads of stored (key, value) rows and make them durable."""
+        self.store.bulk_extend(
+            quad
+            for _key, value in rows
+            for quad in self._record_quads(kind, json.loads(value))
+        )
+        self.store.flush()
 
     def _term(self, name: str) -> ox.NamedNode:
         """`ns + name` as an IRI; the few distinct names repeat on every record."""
@@ -3064,6 +3389,8 @@ class KG:
             props = dict(previous.get("props", {})) if previous else {}
             for prop, value in (incoming.get("props") or {}).items():
                 merged = _merge_set_prop(kind, incoming, prop, props.get(prop), value)
+                if merged is None and on_conflict == "error":
+                    merged = _merge_pin(prop, props.get(prop), value)
                 if merged is not None:
                     props[prop] = merged
                     continue
@@ -3135,6 +3462,79 @@ class KG:
             self.content.execute("INSERT INTO node_fts(node_fts) VALUES('rebuild')")
         for sql in CHUNK_TRIGGERS + NODE_TRIGGERS:
             self.content.execute(sql)
+
+    def _rebuild_fts(self, clock: _Clock) -> None:
+        """`_bulk_index_end`'s rebuild in committed steps, for a staged import.
+
+        Each step indexes FTS_CHUNK_ROWS rows by rowid and commits its cursor
+        with them, so a killed or stopped rebuild resumes after the last step.
+        Measured as fast as one 'rebuild'. Only for a disposable stage: a load
+        must index inside its own single transaction.
+        """
+        cursor = json.loads(self._meta("fts_cursor") or "null")
+        if cursor is None:
+            with self.content:
+                self.content.execute(
+                    "INSERT INTO chunks_fts(chunks_fts) VALUES('delete-all')"
+                )
+                self.content.execute("DELETE FROM locations_fts")
+                self.content.execute(
+                    "INSERT INTO node_fts(node_fts) VALUES('delete-all')"
+                )
+                cursor = {"table": "chunks", "rowid": 0}
+                self._set_meta("fts_cursor", json.dumps(cursor))
+        tables = ("chunks", "node_index")
+        counts = {
+            table: self.content.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in tables
+        }
+        position = tables.index(cursor["table"])
+        done = sum(counts[table] for table in tables[:position])
+        done += self.content.execute(
+            f"SELECT COUNT(*) FROM {cursor['table']} WHERE rowid<=?",
+            (cursor["rowid"],),
+        ).fetchone()[0]
+        clock.begin("index", sum(counts.values()), done)
+        for table in tables[position:]:
+            last = cursor["rowid"] if table == cursor["table"] else 0
+            while True:
+                upper, rows = self.content.execute(
+                    f"SELECT MAX(rowid), COUNT(*) FROM (SELECT rowid FROM {table} "
+                    "WHERE rowid>? ORDER BY rowid LIMIT ?)",
+                    (last, FTS_CHUNK_ROWS),
+                ).fetchone()
+                if not rows:
+                    break
+                with clock.unit(), self.content:
+                    self._fts_chunk(table, last, upper)
+                    self._set_meta(
+                        "fts_cursor", json.dumps({"table": table, "rowid": upper})
+                    )
+                last = upper
+                done += rows
+                clock.advance(done)
+        clock.finish()
+
+    def _fts_chunk(self, table: str, low: int, high: int) -> None:
+        """Index rows low < rowid <= high of `table` in the caller's transaction."""
+        span = (low, high)
+        if table == "chunks":
+            self.content.execute(
+                "INSERT INTO chunks_fts(rowid, heading, text) SELECT rowid, heading, "
+                "text FROM chunks WHERE rowid>? AND rowid<=?",
+                span,
+            )
+            self.content.execute(
+                "INSERT INTO locations_fts(rowid, loc) SELECT rowid, loc FROM chunks "
+                "WHERE rowid>? AND rowid<=?",
+                span,
+            )
+        else:
+            self.content.execute(
+                "INSERT INTO node_fts(rowid, name, text) SELECT rowid, name, text "
+                "FROM node_index WHERE rowid>? AND rowid<=?",
+                span,
+            )
 
     def _write_chunk(self, node):
         props = node.get("props", {})
@@ -3484,6 +3884,8 @@ class KG:
         usage: bool = True,
         memory_only: bool = False,
         batch_records: int | None = None,
+        time_budget: float | None = None,
+        progress=None,
     ) -> dict:
         """Merge a package. With `memory_only`, take only the memory notes and the
         nodes their edges reach: the way to merge a fork's lessons without bringing
@@ -3492,10 +3894,17 @@ class KG:
         A package with more than `batch_records` records (IMPORT_BATCH_RECORDS by
         default) or more than IMPORT_BATCH_BYTES of records is streamed; see
         `_import_streamed`. Smaller packages load in memory, in one transaction.
+
+        A streamed import calls `progress` with one dict per progress line and
+        stops at a step boundary once `time_budget` seconds would be exceeded,
+        returning a report with "status": "incomplete". Calling it again with
+        the same package and options continues where it stopped, and so does a
+        call after a kill. Small packages and dry runs ignore the budget.
         """
         batch = IMPORT_BATCH_RECORDS if batch_records is None else batch_records
         if type(batch) is not int or batch <= 0:
             raise GraphValidationError("batch_records must be a positive integer")
+        clock = _Clock(self.name, time_budget, progress)
         with _PackageStream(path, max_bytes) as package:
             if package.large(batch):
                 return self._import_streamed(
@@ -3507,6 +3916,7 @@ class KG:
                     usage=usage,
                     memory_only=memory_only,
                     batch=batch,
+                    clock=clock,
                 )
         manifest, nodes, edges, usage_rows = self.read_package(
             path, max_bytes=max_bytes, with_usage=True
@@ -3573,76 +3983,140 @@ class KG:
         usage: bool,
         memory_only: bool,
         batch: int,
+        clock: _Clock,
     ) -> dict:
-        """Import a large package in bounded memory, all or nothing.
+        """Import a large package in bounded memory, all or nothing, resumably.
 
         The scan checks member checksums, then validates every record against a
-        key index on disk. A probe then merges into this graph inside one
-        transaction that is always rolled back: a dry run reports from it,
-        conflicts are rejected by it, and an import that would change nothing
-        ends with it, without copying the graph. Only a real change is merged
-        into a staged copy, checked, and swapped in.
+        key index on disk. A probe then merges into this graph inside a
+        transaction that is always rolled back: conflicts are rejected by it,
+        and an import that would change nothing ends with it, without copying
+        the graph. Only a real change is merged into a staged copy, checked, and
+        swapped in.
+
+        Every step commits its progress (`_resume_job`), so the import stops
+        cleanly when the clock's budget runs out and a later call with the same
+        package and options, or one after a kill, continues from there. The
+        live graph changes only at the swap.
         """
         if on_conflict not in {"error", "incoming"}:
             raise GraphValidationError("on_conflict must be error or incoming")
-        self._clear_stale_staging()
         merge = {
             "replace": replace,
             "on_conflict": on_conflict,
             "memory_only": memory_only,
             "batch": batch,
         }
+        if dry_run:
+            return self._dry_run_streamed(package, merge, clock)
+        options = {**merge, "batch_bytes": IMPORT_BATCH_BYTES, "usage": usage}
+        job = self._resume_job(package, options)
+        try:
+            return self._run_job(package, job, merge, blob_dir, usage, clock)
+        except _OutOfTime as stop:
+            return {
+                "status": "incomplete",
+                "resumable": True,
+                **{
+                    key: stop.report[key] for key in ("graph", "phase", "done", "total")
+                },
+                "elapsed_s": stop.report["elapsed_s"],
+                "package": str(package.path),
+                "next": "run the same import again to continue",
+            }
+        except Exception:
+            # A failed import leaves nothing to resume: the next one starts over.
+            self._drop_job(job)
+            raise
+
+    def _dry_run_streamed(self, package, merge, clock) -> dict:
+        """Report what a streamed import would change, from one rolled-back probe.
+
+        A dry run cannot be split across runs, so it ignores the time budget,
+        and it leaves any pending resumable import alone.
+        """
+        clock = _Clock(self.name, None, clock.emit)
         with _scanned(
             package,
-            memory_only,
+            merge["memory_only"],
             directory=self.home,
-            prefix=f".{self._staging_prefix()}.scan-",
+            prefix=f".{self._staging_prefix()}{SCAN_INFIX}",
         ) as (index, scan):
-            selection = None
-            if memory_only:
-                selection = {
-                    "memory_nodes": index.count(
-                        "SELECT COUNT(*) FROM nodes WHERE memory=1"
-                    ),
-                    "evidence_nodes": index.count("SELECT COUNT(*) FROM reached"),
-                    "edges": scan["selected_edges"],
-                }
-            report = None
-            # A replacement always changes the graph and cannot conflict, so
-            # only its dry run needs the probe.
-            if dry_run or not replace:
-                report = self._merge_package(
-                    package, index, scan, probe=True, stop_early=not dry_run, **merge
-                )
-            if dry_run:
-                return {
-                    **report["validation"],
-                    "dry_run": True,
-                    "mode": _load_mode(replace, None),
-                    "created": report["created"],
-                    "updated": report["updated"],
-                    "removed": 0,
-                    "conflicts": report["conflicts"],
-                    "conflicts_total": report["conflicts_total"],
-                    "package": str(package.path),
-                    "manifest": package.manifest,
-                    "streamed": {"batch_records": batch, "batches": report["batches"]},
-                    **({"memory_only": selection} if selection else {}),
-                }
-            if report and report["conflicts_total"]:
-                conflicts = report["_conflicts"]
-                raise GraphValidationError(
-                    conflict_message(conflicts.kept, total=conflicts.total)
-                )
-            kept = extract_blobs(package.path, self.blob_path)
-            if report is None or report["changed"]:
-                report = self._stage_and_swap(package, index, scan, **merge)
-        merged = 0
-        if usage and (scan["usage_rows"] or replace):
-            merged = self._import_usage(package, replace, batch)
+            selection = self._selection(index, scan) if merge["memory_only"] else None
+            report = self._merge_package(
+                package, index, scan, probe=True, clock=clock, **merge
+            )
+        return {
+            **report["validation"],
+            "dry_run": True,
+            "mode": _load_mode(merge["replace"], None),
+            "created": report["created"],
+            "updated": report["updated"],
+            "removed": 0,
+            "conflicts": report["conflicts"],
+            "conflicts_total": report["conflicts_total"],
+            "package": str(package.path),
+            "manifest": package.manifest,
+            "streamed": {"batch_records": merge["batch"], "batches": report["batches"]},
+            **({"memory_only": selection} if selection else {}),
+        }
+
+    @staticmethod
+    def _selection(index, scan) -> dict:
+        return {
+            "memory_nodes": index.count("SELECT COUNT(*) FROM nodes WHERE memory=1"),
+            "evidence_nodes": index.count("SELECT COUNT(*) FROM reached"),
+            "edges": scan["selected_edges"],
+        }
+
+    def _run_job(self, package, job, merge, blob_dir, usage, clock) -> dict:
+        """Carry a resumable import forward from wherever its job stands."""
+        swapped = self._meta("import_job") == job["token"]
+        work = self._scan_dir(job["token"])
+        work.mkdir(parents=True, exist_ok=True)
+        index = _PackageIndex(work / "keys.sqlite3", durable=True)
+        try:
+            if job["scan"] is None:
+                try:
+                    scan = _scan_resumable(
+                        package, index, merge["memory_only"], merge["batch"], clock
+                    )
+                except PACKAGE_ERRORS as exc:
+                    raise _package_error(package.path, exc) from exc
+                scan.pop("records")
+                job["scan"] = scan
+                self._write_job(job)
+            scan = job["scan"]
+            selection = self._selection(index, scan) if merge["memory_only"] else None
+            if swapped:
+                report = job["report"]
+            else:
+                report = None
+                probed = job["staged"] or job.get("changes")
+                if not probed and not merge["replace"]:
+                    report = self._probe_job(package, index, scan, job, merge, clock)
+                    if report["changed"]:
+                        job["changes"] = True  # so a stop before staging keeps it
+                        self._write_job(job)
+                if job.get("blobs") is None:
+                    job["blobs"] = extract_blobs(package.path, self.blob_path)
+                    self._write_job(job)
+                if report is None or report["changed"]:
+                    report = self._stage_and_swap(
+                        package, index, scan, job, clock, **merge
+                    )
+            merged = 0
+            if usage and (scan["usage_rows"] or merge["replace"]):
+                clock.begin("usage", scan["usage_rows"])
+                merged = self._import_usage(package, merge["replace"], merge["batch"])
+                clock.finish()
+        finally:
+            index.close()
+        kept = job["blobs"]
+        self._drop_job(job)
         result = self._summary(
             report["validation"],
-            _load_mode(replace, None),
+            _load_mode(merge["replace"], None),
             report["created"],
             report["updated"],
             report["written"],
@@ -3654,10 +4128,123 @@ class KG:
             kept,
             blob_dir,
             {"rows": scan["usage_rows"], "merged": merged},
-            streamed={"batch_records": batch, "batches": report["batches"]},
+            streamed={"batch_records": merge["batch"], "batches": report["batches"]},
             memory_only=selection,
         )
 
+    def _probe_job(self, package, index, scan, job, merge, clock) -> dict:
+        """The probe of a resumable import; rejects conflicts, saves its cursor."""
+        try:
+            report = self._merge_package(
+                package,
+                index,
+                scan,
+                probe=True,
+                stop_early=True,
+                clock=clock,
+                resume=job["probe"],
+                **merge,
+            )
+        except _OutOfTime as stop:
+            job["probe"] = stop.cursor
+            self._write_job(job)
+            raise
+        if report["conflicts_total"]:
+            conflicts = report["_conflicts"]
+            raise GraphValidationError(
+                conflict_message(conflicts.kept, total=conflicts.total)
+            )
+        return report
+
+    # ------------------------------------------------------------ resume state
+    def _resume_path(self) -> Path:
+        return self.home / f".{self._staging_prefix()}{RESUME_SUFFIX}"
+
+    def _scan_dir(self, token: str) -> Path:
+        return self.home / f".{self._staging_prefix()}{SCAN_INFIX}{token}"
+
+    def _stage_name(self, token: str) -> str:
+        return f"{self._staging_prefix()}{STAGING_INFIX}{token}"
+
+    @staticmethod
+    def _package_fingerprint(package) -> dict:
+        """What must match for a stopped import to continue with this package.
+
+        Size and modification time catch a rewritten file; the manifest digest
+        pins the member checksums every pass is verified against.
+        """
+        stat = package.path.stat()
+        return {
+            "size": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+            "manifest_sha256": hashlib.sha256(
+                package.archive.read("manifest.json")
+            ).hexdigest(),
+        }
+
+    def _read_job(self) -> dict | None:
+        try:
+            job = json.loads(self._resume_path().read_text())
+        except (OSError, ValueError):
+            return None
+        return job if isinstance(job, dict) else None
+
+    def _write_job(self, job: dict) -> None:
+        path = self._resume_path()
+        temporary = path.with_name(path.name + ".tmp")
+        with open(temporary, "w") as out:
+            json.dump(job, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+        _fsync_dir(self.home)
+
+    def _drop_job(self, job: dict) -> None:
+        """Delete a job's scan, stage and state; a `.failed-` stage stays."""
+        shutil.rmtree(self._scan_dir(job["token"]), ignore_errors=True)
+        self._remove_graph_files(self._stage_name(job["token"]))
+        self._resume_path().unlink(missing_ok=True)
+
+    def _resume_job(self, package, options: dict) -> dict:
+        """The pending job for this package and these options, or a new one.
+
+        A pending job continues only while the graph is as it was when the job
+        began (or the job already swapped its stage in): a write between two
+        runs would otherwise be lost at the swap. Anything else discards it.
+        """
+        fingerprint = self._package_fingerprint(package)
+        job = self._read_job()
+        if job is not None:
+            matches = (
+                job.get("format") == RESUME_FORMAT
+                and job.get("package") == fingerprint
+                and job.get("options") == options
+            )
+            current = job.get("token") is not None and (
+                self._meta("import_job") == job["token"]
+                or self._meta("revision") == job.get("base")
+            )
+            if matches and current:
+                self._clear_stale_staging(keep=job["token"])
+                return job
+            if job.get("token"):
+                self._drop_job(job)
+        self._clear_stale_staging()
+        job = {
+            "format": RESUME_FORMAT,
+            "token": secrets.token_hex(6),
+            "package": fingerprint,
+            "options": options,
+            "base": self._meta("revision"),
+            "scan": None,
+            "probe": None,
+            "staged": False,
+            "blobs": None,
+        }
+        self._write_job(job)
+        return job
+
+    # ----------------------------------------------------------------- staging
     def _staging_prefix(self) -> str:
         """Name stem of this graph's staged copies; long names are hashed to fit."""
         if len(self.name) <= 108:
@@ -3670,9 +4257,10 @@ class KG:
             path.unlink(missing_ok=True)
         shutil.rmtree(self.home / "blobs" / name, ignore_errors=True)
 
-    def _clear_stale_staging(self) -> None:
-        """Delete what a killed import of this graph left behind.
+    def _clear_stale_staging(self, keep: str | None = None) -> None:
+        """Delete what a killed or abandoned import of this graph left behind.
 
+        `keep` is the token of the pending job whose scan and stage continue.
         Safe while this graph is open: its RDF lock keeps every other process
         from importing into it, so no live stage can match these names.
         """
@@ -3686,30 +4274,58 @@ class KG:
             ),
             (self.home / "content", rf"{stage}\.sqlite3(-journal|-wal|-shm)?"),
             (self.home / "blobs", stage),
-            (self.home, rf"\.{stem}\.scan-\w+"),
+            (self.home, rf"\.{stem}{re.escape(SCAN_INFIX)}\w+"),
+            (self.home, rf"\.{stem}{re.escape(RESUME_SUFFIX)}\.tmp"),
         )
+        kept = (f"{STAGING_INFIX}{keep}", f"{SCAN_INFIX}{keep}") if keep else ()
         for directory, pattern in patterns:
             if not directory.is_dir():
                 continue
             for entry in directory.iterdir():
                 if not re.fullmatch(pattern, entry.name):
                     continue
+                if any(mark in entry.name for mark in kept):
+                    continue
                 if entry.is_dir() and not entry.is_symlink():
                     shutil.rmtree(entry, ignore_errors=True)
                 else:
                     entry.unlink(missing_ok=True)
 
-    def _stage_copy(self) -> KG:
+    def _seconds(self, rate: int) -> float:
+        """Estimated seconds to pass over this graph's SQLite file at `rate`."""
+        return self.content_path.stat().st_size / rate
+
+    def _stage_open(self, job: dict, clock: _Clock) -> KG:
+        """The job's stage: reopened if an earlier run made it, else copied."""
+        name = self._stage_name(job["token"])
+        if job["staged"]:
+            content = self.home / "content" / f"{name}.sqlite3"
+            if content.exists() and (self.home / "rdf" / f"{name}.oxi").exists():
+                return KG(name, clock=clock)
+            # Deleted by hand: the live graph is unchanged, so copy it afresh.
+            job["staged"] = False
+        clock.begin("stage", 1)
+        with clock.unit(self._seconds(COPY_BYTES_PER_SECOND)):
+            staging = self._stage_copy(name)
+            with staging.content:
+                staging._set_meta("import_job", job["token"])
+            job["staged"] = True
+            self._write_job(job)
+        clock.finish()
+        return staging
+
+    def _stage_copy(self, name: str | None = None) -> KG:
         """Open a private copy of this graph to stage an import in.
 
         SQLite is copied with its backup API; the RDF index is checkpointed,
         which hard-links its files instead of copying them.
         """
-        name = f"{self._staging_prefix()}{STAGING_INFIX}{secrets.token_hex(6)}"
+        name = name or self._stage_name(secrets.token_hex(6))
         self._flush_usage()  # counted use belongs in the copy, or the swap loses it
         if self.content.in_transaction:
             self.content.commit()
         try:
+            self._remove_graph_files(name)  # a copy cut short by a kill
             copy = sqlite3.connect(self.home / "content" / f"{name}.sqlite3")
             try:
                 with copy:
@@ -3724,18 +4340,28 @@ class KG:
             raise
 
     def _stage_finish(self, staged: dict) -> None:
-        """Reject a conflicting stage, else index it and bring RDF up to date."""
+        """Reject a conflicting stage, else index it and bring RDF up to date.
+
+        Both rebuilds run in committed steps under the import's clock; the
+        stage's `import_phase` records that indexing is done.
+        """
         conflicts = staged["_conflicts"]
         if conflicts.total:
             raise GraphValidationError(
                 conflict_message(conflicts.kept, total=conflicts.total)
             )
+        clock = self._clock or _Clock(self.name)
         changed = staged["changed"]
-        with self.content:
-            if staged["bulk"]:
-                self._bulk_index_end(rebuild=changed > staged["cleared"])
-            if changed:
-                self._set_meta("revision", staged["base"] + 1)
+        if self._meta("import_phase") is None:
+            if staged["bulk"] and changed > staged["cleared"]:
+                self._rebuild_fts(clock)
+            with self.content:
+                if staged["bulk"]:
+                    self._bulk_index_end(rebuild=False)
+                if changed:
+                    self._set_meta("revision", staged["base"] + 1)
+                self._set_meta("import_phase", "indexed")
+                self.content.execute("DELETE FROM metadata WHERE key='fts_cursor'")
         if not changed:
             return
         if staged["live"]:
@@ -3745,24 +4371,39 @@ class KG:
             with self.content:
                 self._set_meta("rdf_revision", staged["base"] + 1)
         else:
-            self._ensure_rdf()
+            self._ensure_rdf(clock)
 
     def _swap_in(self, staging: KG) -> None:
         """Replace this graph's files with a finished stage, then reopen.
 
+        Usage counted in this graph since the stage was copied (between two
+        runs of a resumed import) is merged into the stage by maximum first.
         SQLite moves first: it is authoritative, and its revision is ahead of
         the old RDF stamp. It also carries SWAP_PENDING as its RDF revision, so
         if the RDF move is cut short the next open rebuilds the index instead
         of trusting the old one. Only after both moves, and only if the staged
         index was current, is the marker cleared.
         """
+        self._flush_usage()
+        if self.content.in_transaction:
+            self.content.commit()
         revision = staging._meta("revision")
         current = (
             staging._state_stamp() == int(revision)
             and staging._meta("rdf_revision") == revision
         )
-        with staging.content:
-            staging._set_meta("rdf_revision", SWAP_PENDING)
+        staging.content.execute("ATTACH DATABASE ? AS live", (str(self.content_path),))
+        try:
+            with staging.content:
+                staging.content.execute(
+                    "INSERT INTO usage(h, hits, reads, day) "
+                    "SELECT h, hits, reads, day FROM live.usage WHERE true "
+                    "ON CONFLICT(h) DO UPDATE SET hits = max(hits, excluded.hits), "
+                    "reads = max(reads, excluded.reads), day = max(day, excluded.day)"
+                )
+                staging._set_meta("rdf_revision", SWAP_PENDING)
+        finally:
+            staging.content.execute("DETACH DATABASE live")
         staged_content, staged_rdf = staging.content_path, staging.graph_path
         token = staging.name.rsplit("-", 1)[-1]
         staging.close()
@@ -3783,14 +4424,17 @@ class KG:
             finally:
                 content.close()
         finally:
-            self.__init__(self.name)
+            clock = self._clock
+            self.__init__(self.name, clock=clock)
 
-    def _package_batches(self, package, index, memory_only: bool, batch: int):
-        """(kind, records) in package order and bounded batches, re-checked as
-        they are read, with `memory_only` applied."""
+    def _package_batches(self, package, index, memory_only: bool, batch: int, skip):
+        """(kind, records, position) in package order and bounded batches,
+        re-checked as they are read, with `memory_only` applied. `position` is
+        how many records of that kind the batch reaches; `skip` holds where an
+        earlier run stopped."""
         for kind, member in (("node", "nodes.jsonl"), ("edge", "edges.jsonl")):
-            number = 0
-            for records in package.batches(member, batch):
+            number = skip[kind]
+            for records in package.batches(member, batch, skip=number):
                 wanted = []
                 for record in records:
                     if kind == "node":
@@ -3808,7 +4452,7 @@ class KG:
                     if keep:
                         wanted.append(record)
                 if wanted:
-                    yield kind, wanted
+                    yield kind, wanted, number
 
     def _merge_package(
         self,
@@ -3821,72 +4465,141 @@ class KG:
         batch,
         probe=False,
         stop_early=False,
+        clock=None,
+        resume=None,
     ):
         """Merge the package into this graph, one bounded batch at a time.
 
         As a probe, everything runs in one transaction that is rolled back at
         the end. With `stop_early` the probe ends at the first batch that would
         change something, unless it found conflicts: those are all collected.
-        Otherwise (a staged copy) each batch commits on its own: the stage is
-        disposable, and small transactions keep the rollback journal small.
-        The full-text triggers stay off for a large load, and the RDF index
-        follows batch by batch only while the change stays small next to the
-        graph.
+        A probe stopped by the clock leaves its cursor on the `_OutOfTime` it
+        raises, and `resume` continues from it: every batch before the cursor
+        changed nothing, or only produced conflicts, so skipping it is exact.
+
+        Otherwise (a staged copy) each batch commits on its own, together with
+        the stage's cursor in its metadata: the stage is disposable, small
+        transactions keep the rollback journal small, and a stopped or killed
+        merge continues after the last committed batch. A merge that finished
+        returns its saved report without reading the package again. The
+        full-text triggers stay off for a large load, and the RDF index follows
+        batch by batch only while the change stays small next to the graph and
+        the merge was never interrupted.
         """
-        base = int(self._meta("revision"))
+        clock = clock or _Clock(self.name)
+        saved = None if probe else json.loads(self._meta("import_cursor") or "null")
+        cursor = saved or resume or {}
         conflicts = _Conflicts(CONFLICTS_KEPT)
-        created = updated = written = changed = batches = 0
-        loaded = {"node": 0, "edge": 0}
-        live = not probe and not replace and self._meta("rdf_revision") == str(base)
+        conflicts.restore(cursor.get("conflicts"))
+        base = cursor.get("base", int(self._meta("revision")))
+        created = cursor.get("created", 0)
+        updated = cursor.get("updated", 0)
+        written = cursor.get("written", 0)
+        changed = cursor.get("changed", 0)
+        batches = cursor.get("batches", 0)
+        loaded = dict(cursor.get("loaded", {"node": 0, "edge": 0}))
+        position = dict(cursor.get("position", {"node": 0, "edge": 0}))
+        live = (
+            not saved
+            and not probe
+            and not replace
+            and self._meta("rdf_revision") == str(base)
+        )
         incoming = (
             index.count("SELECT COUNT(*) FROM nodes WHERE memory=1")
             + index.count("SELECT COUNT(*) FROM reached")
             if memory_only
             else scan["nodes"]
         )
+        bulk = cursor.get("bulk", False)
+        cleared = cursor.get("cleared", 0)
+        finished = cursor.get("finished", False)
+
+        def state():
+            return {
+                "base": base,
+                "bulk": bulk,
+                "cleared": cleared,
+                "created": created,
+                "updated": updated,
+                "written": written,
+                "changed": changed,
+                "batches": batches,
+                "loaded": dict(loaded),
+                "position": dict(position),
+                "conflicts": conflicts.state(),
+                "finished": finished,
+            }
+
         step = contextlib.nullcontext() if probe else self.content
         if probe and not self.content.in_transaction:
             self.content.execute("BEGIN")
+        clock.begin(
+            "probe" if probe else "merge",
+            scan["nodes"] + scan["edges"],
+            position["node"] + position["edge"],
+        )
         try:
-            with step:
-                if replace:
-                    changed = self.content.execute(
-                        "SELECT COUNT(*) FROM records"
-                    ).fetchone()[0]
-                    self.content.execute("DELETE FROM records")
-                    self.content.execute("DELETE FROM chunks")
-                    self.content.execute("DELETE FROM node_index")
-                bulk = self._bulk_index_begin(incoming, replace)
-            cleared = changed
-            for kind, records in self._package_batches(
-                package, index, memory_only, batch
-            ):
-                if kind == "node":
-                    _seal_chunks(records)
-                delta = [] if live else None
+            if not saved:
                 with step:
-                    made, renewed, chunks = self._merge_records(
-                        kind, records, on_conflict, conflicts, delta
-                    )
-                created += made
-                updated += renewed
-                written += chunks
-                changed += made + renewed
-                loaded[kind] += len(records)
-                batches += 1
-                if live:
-                    total = self.content.execute(
-                        "SELECT COUNT(*) FROM records"
-                    ).fetchone()[0]
-                    if (changed - cleared) * RDF_DELTA_RATIO > total:
-                        live = False  # cheaper to rebuild once at the end
-                    else:
-                        self._apply_quads((), delta)
+                    if replace:
+                        changed = self.content.execute(
+                            "SELECT COUNT(*) FROM records"
+                        ).fetchone()[0]
+                        self.content.execute("DELETE FROM records")
+                        self.content.execute("DELETE FROM chunks")
+                        self.content.execute("DELETE FROM node_index")
+                    bulk = self._bulk_index_begin(incoming, replace)
+                    if not resume:
+                        cleared = changed
+                    if not probe:
+                        self._set_meta("import_cursor", json.dumps(state()))
+            batched = ()
+            if not finished:
+                batched = self._package_batches(
+                    package, index, memory_only, batch, position
+                )
+            for kind, records, reached in batched:
+                with clock.unit():
+                    if kind == "node":
+                        _seal_chunks(records)
+                    delta = [] if live else None
+                    with step:
+                        made, renewed, chunks = self._merge_records(
+                            kind, records, on_conflict, conflicts, delta
+                        )
+                        created += made
+                        updated += renewed
+                        written += chunks
+                        changed += made + renewed
+                        loaded[kind] += len(records)
+                        position[kind] = reached
+                        batches += 1
+                        if not probe:
+                            self._set_meta("import_cursor", json.dumps(state()))
+                    if live:
+                        total = self.content.execute(
+                            "SELECT COUNT(*) FROM records"
+                        ).fetchone()[0]
+                        if (changed - cleared) * RDF_DELTA_RATIO > total:
+                            live = False  # cheaper to rebuild once at the end
+                        else:
+                            self._apply_quads((), delta)
+                clock.advance(position["node"] + position["edge"])
                 if stop_early and changed > cleared and not conflicts.total:
                     break
+            else:
+                if not finished and not probe:
+                    finished = True
+                    with self.content:
+                        self._set_meta("import_cursor", json.dumps(state()))
+        except _OutOfTime as stop:
+            stop.cursor = state()
+            raise
         finally:
             if probe:
                 self.content.rollback()
+        clock.finish()
         validation = {
             "nodes": loaded["node"],
             "unique_nodes": incoming
@@ -3925,8 +4638,13 @@ class KG:
     def _quick_check(self) -> str:
         return self.content.execute("PRAGMA quick_check").fetchone()[0]
 
-    def _stage_and_swap(self, package, index, scan, **merge) -> dict:
-        """Merge into a staged copy, check it, swap it in; returns the merge report.
+    def _stage_and_swap(self, package, index, scan, job, clock, **merge) -> dict:
+        """Merge into the job's stage, check it, swap it in; returns the merge report.
+
+        Every step but the last commits its progress in the stage, so a run that
+        stops or is killed keeps the stage for the next run. The quick_check and
+        the swap form one step: a check is only worth what the swap right after
+        it trusts.
 
         A corrupt stage is never swapped in: one that fails SQLite's
         quick_check, or one whose merge, indexing or VACUUM SQLite reports as
@@ -3934,30 +4652,61 @@ class KG:
         cleanup leaves alone, because a store that broke during VACUUM is
         evidence. Any other error removes the stage as before.
         """
-        staging = self._stage_copy()
+        staging = self._stage_open(job, clock)
+        staging._clock = clock
         failed = cause = None
+        keep = swapping = False
         step = "merge"
         try:
             try:
-                report = staging._merge_package(package, index, scan, **merge)
+                report = staging._merge_package(
+                    package, index, scan, clock=clock, **merge
+                )
                 step = "index"
                 staging._stage_finish(report)
                 step = "VACUUM"
-                staging._compact_after(report["changed"])
+                if staging._meta("import_phase") != "compacted":
+                    clock.begin("compact", 1)
+                    with clock.unit(staging._seconds(VACUUM_BYTES_PER_SECOND)):
+                        staging._compact_after(report["changed"])
+                        with staging.content:
+                            staging._set_meta("import_phase", "compacted")
+                    clock.finish()
                 step = "quick_check"
-                verdict = staging._quick_check()
+                clock.begin("check", 1)
+                with clock.unit(staging._seconds(CHECK_BYTES_PER_SECOND)):
+                    verdict = staging._quick_check()
+                    if verdict == "ok":
+                        clock.finish()
+                        job["report"] = {
+                            key: report[key]
+                            for key in (
+                                "validation",
+                                "created",
+                                "updated",
+                                "written",
+                                "batches",
+                            )
+                        }
+                        self._write_job(job)
+                        clock.begin("swap", 1)
+                        swapping = True
+                        self._swap_in(staging)
+                        clock.finish()
             except sqlite3.DatabaseError as exc:
-                if not _is_corruption(exc):
+                if swapping or not _is_corruption(exc):
                     raise
                 failed, cause = f"{step}: {exc}", exc
             else:
                 if verdict != "ok":
                     failed = f"quick_check: {verdict}"
-                else:
-                    self._swap_in(staging)
+        except BaseException as exc:
+            # A stop or a kill keeps the stage for the next run; an error does not.
+            keep = not isinstance(exc, Exception)
+            raise
         finally:
             staging.close()
-            if failed is None:
+            if failed is None and not keep:
                 self._remove_graph_files(staging.name)
         if failed is not None:
             kept = []
@@ -4376,8 +5125,16 @@ class KG:
             del hit["_rank"]
         return hits[:limit]
 
-    def brief(self, labels=None, per_label: int = 10, width: int = 200) -> dict:
-        """Session-start digest: memory nodes newest first, other labels counted."""
+    def brief(
+        self, labels=None, per_label: int = 10, width: int = 200, used: int = 5
+    ) -> dict:
+        """Session-start digest of memory notes; other labels are counted.
+
+        Pinned notes come first and always, whatever their age. Then each label
+        lists its `per_label` newest notes, and up to `used` older ones that
+        commands returned or opened most (`hits` and `reads`), so a note that
+        keeps proving useful does not drop out once newer notes pile up.
+        """
         counts = Counter(
             {
                 row[0]: row[1]
@@ -4388,33 +5145,92 @@ class KG:
             }
         )
         wanted = list(labels) if labels else [l for l in MEMORY_LABELS if counts[l]]
-        memory = {}
+        memory, pinned = {}, []
         for label in wanted:
             _check_name("label", label)
             items = []
             for (value,) in self._label_rows(label, "value"):
                 record = self._hydrate(json.loads(value))
                 props = record.get("props") or {}
-                items.append(
-                    {
-                        "id": record["id"],
-                        "date": node_date(props),
-                        "summary": node_summary(props, width),
-                        "source": props.get("source") or props.get("repository") or "",
-                    }
-                )
+                item = {
+                    "id": record["id"],
+                    "date": node_date(props),
+                    "summary": node_summary(props, width),
+                    "source": props.get("source") or props.get("repository") or "",
+                }
+                if props.get(PIN_PROP) is True:
+                    pinned.append({"label": label, **item})
+                else:
+                    items.append(item)
             items.sort(key=lambda item: (item["date"], item["id"]), reverse=True)
-            memory[label] = {"count": len(items), "items": items[:per_label]}
+            older = items[per_label:]
+            use = self._use_counts([(label, item["id"]) for item in older])
+            ranked = sorted(
+                (
+                    {**item, "hits": hits, "reads": reads}
+                    for item in older
+                    for hits, reads in [use.get(item["id"], (0, 0))]
+                    if hits or reads
+                ),
+                key=lambda item: (item["reads"] + item["hits"], item["date"]),
+                reverse=True,
+            )
+            memory[label] = {
+                "count": len(items) + sum(1 for p in pinned if p["label"] == label),
+                "items": items[:per_label],
+                "used": ranked[:used],
+            }
+        pinned.sort(key=lambda item: (item["date"], item["id"]), reverse=True)
         return {
             "graph": self.name,
             "nodes": sum(counts.values()),
             "sources": len(self.sources()),
+            "pinned": pinned,
             "memory": memory,
             "other_labels": {
                 label: count
                 for label, count in sorted(counts.items())
                 if label not in memory
             },
+        }
+
+    def _use_counts(self, nodes) -> dict[str, tuple[int, int]]:
+        """(hits, reads) by ID for (label, id) pairs of one label; unused omitted."""
+        keys = {usage_key(label, identifier): identifier for label, identifier in nodes}
+        found = {}
+        pending = list(keys)
+        while pending:
+            part, pending = pending[:500], pending[500:]
+            marks = ",".join("?" * len(part))
+            for h, hits, reads in self.content.execute(
+                f"SELECT h, hits, reads FROM usage WHERE h IN ({marks})", part
+            ):
+                found[keys[h]] = (hits, reads)
+        return found
+
+    def pin(self, nodes, pinned: bool = True) -> dict:
+        """Pin (or unpin) existing nodes so `brief` always lists them.
+
+        Unpinning stores `pinned: false` as an explicit correction; pinning
+        merges normally and wins over an unpinned copy in any later merge.
+        """
+        nodes = list(nodes)
+        for label, identifier in nodes:
+            if not self.exists(label, identifier):
+                close = self.suggest(label, identifier)
+                hint = f"; did you mean {', '.join(close)}?" if close else ""
+                raise GraphValidationError(f"no node {label}:{identifier}{hint}")
+        result = self.load(
+            [
+                {"label": label, "id": identifier, "props": {PIN_PROP: pinned}}
+                for label, identifier in nodes
+            ],
+            (),
+            on_conflict="error" if pinned else "incoming",
+        )
+        return {
+            "pinned" if pinned else "unpinned": [f"{l}:{i}" for l, i in nodes],
+            "updated": result["updated"],
         }
 
     def suggest(self, label: str, identifier: str, limit: int = 5) -> list[str]:

@@ -171,6 +171,13 @@ def build_parser():
         help="report what would change and every conflict; write nothing",
     )
     importer.add_argument(
+        "--time-budget",
+        type=float,
+        metavar="SECONDS",
+        help="stop a large import cleanly before this many seconds and exit 3; "
+        "rerun the same command to continue",
+    )
+    importer.add_argument(
         "--verbose", action="store_true", help="print the full manifest"
     )
     export.add_argument(
@@ -253,13 +260,27 @@ def build_parser():
         "--dump", type=Path, help="also write every counter row as JSONL for analysis"
     )
 
-    brief = command("brief", help="session start: memory nodes newest first")
+    brief = command(
+        "brief", help="session start: pinned notes, then newest and most used"
+    )
     brief.add_argument(
         "--label",
         action="append",
         help="list this label; repeatable (default: memory labels)",
     )
     brief.add_argument("--per-label", type=int, default=10)
+    brief.add_argument(
+        "--used", type=int, default=5, help="older, most-used notes per label"
+    )
+
+    for name, text in (
+        ("pin", "keep notes in every brief, however old"),
+        ("unpin", "return pinned notes to the newest-first lists"),
+    ):
+        pin = command(name, help=text)
+        pin.add_argument(
+            "--node", action="append", required=True, help="LABEL:ID; repeatable"
+        )
 
     find = command("find", help="rank nodes by label, ID and properties")
     group = find.add_mutually_exclusive_group(required=True)
@@ -286,6 +307,7 @@ def build_parser():
         "--link", action="append", default=[], help="REL=LABEL:ID, any relation"
     )
     note.add_argument("--on-conflict", choices=("error", "incoming"), default="error")
+    note.add_argument("--pin", action="store_true", help="list the note in every brief")
 
     delete = command(
         "delete", help="remove nodes with their edges; previews by default"
@@ -419,6 +441,15 @@ def read_refs(path: Path) -> list[tuple[str, str]]:
     return refs
 
 
+# Exit status of an import that stopped at its time budget and can continue.
+INCOMPLETE_EXIT = 3
+
+
+def progress_line(event: dict) -> None:
+    """One JSON progress line on stderr; stdout keeps the single JSON result."""
+    print(json.dumps(event, separators=(",", ":")), file=sys.stderr, flush=True)
+
+
 def main():
     args = build_parser().parse_args()
     if args.command in STANDALONE:
@@ -455,7 +486,12 @@ def run(args, graph):
             dry_run=args.dry_run,
             usage=args.usage,
             memory_only=args.memory_only,
+            time_budget=args.time_budget,
+            progress=progress_line,
         )
+        if result.get("status") == "incomplete":
+            output(result)
+            sys.exit(INCOMPLETE_EXIT)
         if not args.verbose:
             result = compact(
                 {**result, "manifest": manifest_summary(result["manifest"])}
@@ -473,15 +509,13 @@ def run(args, graph):
         )
         return output(result if args.verbose else compact(result))
     if args.command == "brief":
-        result = graph.brief(args.label, per_label=args.per_label)
-        graph.record_use(
-            hits=[
-                (label, item["id"])
-                for label, group in result["memory"].items()
-                for item in group["items"]
-            ]
+        # Not counted as use: brief ranks notes by use, and counting its own
+        # listing would keep whatever it shows on top forever.
+        return output(graph.brief(args.label, per_label=args.per_label, used=args.used))
+    if args.command in {"pin", "unpin"}:
+        return output(
+            graph.pin(map(parse_ref, args.node), pinned=args.command == "pin")
         )
-        return output(result)
     if args.command == "find":
         result = graph.find(
             args.text if args.text else args.keyword,
@@ -538,6 +572,8 @@ def run(args, graph):
             about=args.about,
             links=links,
         )
+        if args.pin:
+            nodes[0]["props"]["pinned"] = True
         for edge in edges:
             if not graph.exists(edge["dst_label"], edge["dst"]):
                 hints = graph.suggest(edge["dst_label"], edge["dst"])

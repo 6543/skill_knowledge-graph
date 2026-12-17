@@ -24,8 +24,12 @@ Decisions the user took explicitly while this version was built (2026-10-17 and 
 | Bugs found while testing the real `woodpecker-history` package are fixed, with the code kept **simple and not bloated**; refactoring is allowed as long as no existing functionality is lost. | the probe, byte-bounded batches, streaming export and inspect, `quick_check` |
 | All code may be **formatted**, and maintainer documentation lives here, **reachable by skill-creator but not by the skill at runtime**. | `ruff.toml`, this file |
 | Peak memory **below 7 GB** in Claude; **offline fallbacks** for ChatGPT. | "Where the skill runs" above |
+| (2026-12-17) Streamed imports **survive host execution timeouts**: a `--time-budget` stops cleanly at a step boundary (exit 3), and a kill mid-step resumes from the last committed step. | `_Clock`, `_resume_job`, `_run_job` |
+| (2026-12-17) Resume is **automatic on a rerun** with the same package (size, mtime, manifest digest) and options while the graph is unchanged; anything else discards the job and starts over. No `--resume` flag. | `_resume_job` |
+| (2026-12-17) Progress is reported as **JSON lines on stderr**, one per phase start/end and at most every 2 s; stdout keeps the one JSON result. No status file or status command. | `_Clock._emit`, `kg.progress_line` |
+| (2026-12-17) `brief` keeps useful old notes: **pinned notes** (`pin`/`unpin`, `note --pin`) are always listed, and **older notes ranked by usage** (`used`) are listed beside the newest. | `KG.brief`, `KG.pin`, `_merge_pin` |
 
-Choices made while implementing those decisions, open to revision with good reason: the 64 MiB byte cap per batch (`IMPORT_BATCH_BYTES`), the rolled-back probe that answers dry runs and skips no-op imports, keeping failed stages as `.failed-` for diagnosis, and merging usage counters after the swap.
+Choices made while implementing those decisions, open to revision with good reason: the 64 MiB byte cap per batch (`IMPORT_BATCH_BYTES`), the rolled-back probe that answers dry runs and skips no-op imports, keeping failed stages as `.failed-` for diagnosis, and merging usage counters after the swap. From 2026-12-17: step sizes `FTS_CHUNK_ROWS` (20,000) and `RDF_CHUNK_RECORDS` (50,000); the throughput constants that estimate single steps; dry runs ignoring the budget; `brief` no longer counting its own listing as use (it ranks by use); `pinned` merging true-wins under the default conflict policy; exit status 3 for an incomplete import.
 
 ## Layout
 
@@ -72,7 +76,7 @@ printf '\nimport store\nstore.IMPORT_BATCH_RECORDS = 1\n' >> scripts/tests/conft
 # then the same with: store.IMPORT_BATCH_BYTES = 200
 ```
 
-Expected failures under forcing are only the tests that assert the in-memory path or exact batch sizes: `test_streamed_import_matches_the_in_memory_import`, `test_small_packages_keep_the_in_memory_path`, `test_in_memory_import_keeps_records_with_unicode_line_separators`, and with the byte cap also `test_streamed_import_never_materializes_the_package`. Anything else failing is a real regression.
+Expected failures under forcing are only the tests that assert the in-memory path or exact batch sizes: `test_streamed_import_matches_the_in_memory_import`, `test_small_packages_keep_the_in_memory_path`, `test_in_memory_import_keeps_records_with_unicode_line_separators`, `test_small_packages_ignore_the_budget`, and with the byte cap also `test_streamed_import_never_materializes_the_package`. Anything else failing is a real regression.
 
 ## Architecture
 
@@ -101,19 +105,34 @@ Expected failures under forcing are only the tests that assert the in-memory pat
 `import_package` picks a path with `_PackageStream.large(batch)`:
 
 1. **In memory** (at most `IMPORT_BATCH_RECORDS` records and at most `IMPORT_BATCH_BYTES` of `nodes.jsonl` plus `edges.jsonl`): `read_package`, then `load` in one transaction, then usage. Unchanged behaviour from before streaming existed.
-2. **Streamed** (`_import_streamed`):
-   1. `_scanned`: checksums, then record validation against the key index under `KG_HOME/.NAME.scan-*`.
-   2. Probe: `_merge_package(probe=True)` merges into the live graph inside one transaction that is always rolled back. A dry run reports from the complete probe. Otherwise the probe stops at the first batch that would change something, unless it found conflicts, which it then collects completely and rejects. No change at all ends the import here, without a copy. `--replace` skips the probe unless it is a dry run, because a replacement always changes the graph and the probe's `DELETE` would journal the whole database.
-   3. Stage: `_stage_copy` copies SQLite with the backup API and checkpoints RDF (`Store.backup`, hard links) to `NAME.import-<12 hex>`. `_merge_package` merges batches (records or bytes, whichever ends first) committing each batch; `_stage_finish` raises on conflicts, rebuilds FTS, bumps the revision, stamps or rebuilds RDF.
+2. **Streamed** (`_import_streamed`). A dry run takes `_dry_run_streamed` (temporary scan, full rolled-back probe, no job, no budget). A real import runs as a resumable job (`_resume_job`, `_run_job`, see "Resumable import" below):
+   1. `_scan_resumable`: checksums, then record validation (`_Validator`) against the durable key index `KG_HOME/.NAME.scan-<token>/keys.sqlite3`, committing the validator state every batch.
+   2. Probe (`_probe_job`): `_merge_package(probe=True)` merges into the live graph inside one transaction that is always rolled back. It stops at the first batch that would change something, unless it found conflicts, which it then collects completely and rejects. No change at all ends the import here, without a copy. `--replace` skips the probe, because a replacement always changes the graph and the probe's `DELETE` would journal the whole database.
+   3. Stage: `_stage_open` copies SQLite with the backup API and checkpoints RDF (`Store.backup`, hard links) to `NAME.import-<token>`, or reopens it on a resumed run. `_merge_package` merges batches (records or bytes, whichever ends first) committing each batch with `import_cursor`; `_stage_finish` raises on conflicts, rebuilds FTS in steps (`_rebuild_fts`), bumps the revision, stamps or rebuilds RDF in steps (`_ensure_rdf`).
    4. Check: `PRAGMA quick_check` on the stage. A stage that fails it, or on which any step (merge, index, `_compact_after`'s VACUUM) raises a corruption error (`_is_corruption`: `SQLITE_CORRUPT`/`SQLITE_NOTADB`), is renamed with its journal to `NAME.failed-<hex>.*` and reported; never swapped in. Other errors (disk full, conflicts) still remove the stage. Cleanup never touches `.failed-` names, because a store that broke (for example during VACUUM in a synchronized folder) is evidence.
    5. Swap (`_swap_in`): stage marked `rdf_revision = SWAP_PENDING`; SQLite file replaced first; RDF directory swapped with two renames (`_swap_rdf`, which restores the old directory if the second rename fails); marker cleared only if the staged index was current; the `KG` object reopens itself.
    6. Usage counters merge into the live graph afterwards, in batches (`_import_usage`), as in the in-memory path.
-3. `_clear_stale_staging` deletes leftovers of a killed import of the same graph before a streamed import starts. Safe only because the graph's RDF lock is held.
+3. `_clear_stale_staging` deletes leftovers of abandoned imports of the same graph when a job starts or resumes, except the pending job's own scan and stage. Safe only because the graph's RDF lock is held.
+
+### Resumable import
+
+The job state lives in three places, each committed atomically with the work it describes:
+
+- `.NAME.resume.json` (`_write_job`: temp file, fsync, rename): token, package fingerprint, options, base revision, scan result, probe cursor, `changes` (probe found a change), `staged`, blob report, and the merge report written just before the swap.
+- The scan index (`_PackageIndex(durable=True)`: rollback journal, `state` table) holds the `_Validator` counters and position.
+- The stage's metadata: `import_job` (token), `import_cursor` (merge position, counters, conflicts, `finished`), `fts_cursor`, `rdf_cursor` (also used by every `_ensure_rdf`, not only imports), `import_phase` (`indexed`, `compacted`).
+
+`_Clock.unit()` wraps every step. With a budget it raises `_OutOfTime` (a `BaseException`, like a kill) before a step that would not fit; the first step of a run always runs. `_import_streamed` turns `_OutOfTime` into the incomplete report; an `Exception` drops the job; any other `BaseException` keeps it. The rule that keeps runs from livelocking: **every step's outcome must be persisted before the next step can be refused**. The probe's "would change" verdict (`job["changes"]`) and the quick_check (one step with the swap) exist because of it.
+
+A resumed job is valid only while the live graph's revision equals the job's base (no write in between) or the live graph carries the job's `import_job` mark (the swap happened, so only usage and cleanup remain). Usage counted between runs does not bump the revision; `_swap_in` merges the live usage table into the stage by maximum before moving files.
+
+`_package_batches` and `_PackageStream.batches(skip=)` skip already-merged records by count: skipped lines are still hashed, so the member checksum is still verified at the end of every completed pass. The fingerprint includes mtime so a rewritten file cannot mix two versions across runs.
 
 ## Invariants that must survive any edit
 
 - SQLite commits before RDF is stamped; RDF can always be rebuilt from SQLite, never the reverse.
-- An import is all or nothing for records: no partial batch ever becomes visible in the live graph.
+- An import is all or nothing for records: no partial batch ever becomes visible in the live graph, however many runs it takes.
+- Every resumable step commits its progress together with its work, and its outcome is persisted before the next step can be refused by the budget.
 - A crash at any point of the swap leaves either the old graph or the new records with an RDF index that is current or marked for rebuild. Never new records with a stale index trusted as current.
 - Streamed import, export and inspect hold at most one batch of records (plus the RDF rebuild), not the package.
 - Package members are split on `\n` only, never `str.splitlines()`: canonical JSON leaves U+2028, U+2029 and U+0085 unescaped.
@@ -146,11 +165,12 @@ Expected failures under forcing are only the tests that assert the in-memory pat
 - Force the streamed path in a test with `batch_records=` on `import_package`, or by monkeypatching `store.IMPORT_BATCH_RECORDS` / `store.IMPORT_BATCH_BYTES` (both read at call time).
 - Prove "never materializes" by monkeypatching `KG.read_package` to raise, and by spying on `KG._merge_records` batch sizes.
 - Simulate crashes by monkeypatching `store._swap_rdf` (or another step) to raise `KeyboardInterrupt`, then reopen the graph and compare a snapshot.
+- Test resumption with `time_budget=0` (exactly one step per run) and by raising a `BaseException` subclass from a step (`test_resume_import.py`: `_PackageIndex.add`, `_merge_records`, `_fts_chunk`, `_rdf_chunk`, `_compact_after`, `_quick_check`, `_import_usage`); the final snapshot must equal a plain import. Patch `FTS_CHUNK_ROWS`, `RDF_CHUNK_RECORDS` and `BULK_INDEX_MIN` down so a tiny corpus has several steps per phase.
 - Simulate a corrupt stage by monkeypatching `KG._quick_check`, or for real with `corrupt_sqlite` in `test_stream_import.py` (needs at least 1,000 changed records so `_compact_after` runs VACUUM).
 - Compare paths by snapshot (records, triple count, SPARQL count, search and find results), not by internal tables.
 - Test behaviour, contracts, regressions and edge cases; do not test declarations or third-party behaviour.
 
-`scripts/tests/test_stream_import.py` covers the byte limit, both import paths, the probe, staging, swap safety, stale and failed stages, streaming export and inspect, and the U+2028 regression.
+`scripts/tests/test_resume_import.py` covers the budget, kills at every kind of step, job invalidation, progress lines and the CLI exit status. `scripts/tests/test_stream_import.py` covers the byte limit, both import paths, the probe, staging, swap safety, stale and failed stages, streaming export and inspect, and the U+2028 regression.
 
 ## Measuring
 
@@ -178,14 +198,26 @@ Reference numbers, `woodpecker-history.graph-skill-db` (314,794 nodes, 656,457 e
 | `inspect` | 62 s | 37 MiB |
 | `export` | 44 s | 148 MiB |
 
+Synthetic package, 2026-12-17 (202,001 nodes, 351,997 edges, 237 MB uncompressed; `scripts/tests` does not build it: 4,000 generated markdown files through `ingest.py` plus 150,000 `Entity` nodes and 300,000 random edges), 2 CPUs, 8 GiB RAM, same machine and session:
+
+| Command | Before | After |
+|---|---|---|
+| `import` into an empty graph | 72 s, 1,493 MiB | 77 s, 811 MiB |
+| Unchanged re-import | 32 s, 316 MiB | 31 s, 316 MiB |
+| `import --time-budget 20`, rerun until exit 0 | n/a | 7 runs, 111 s, each at most 20.3 s |
+
+Phase times after the change (one run, empty graph): scan 15 s, probe 2 s, merge 16 s, full-text rebuild 13 s, RDF rebuild 26 s, VACUUM 4 s, quick_check 2 s. Wall times vary by about 10% between identical runs on this machine.
+
 The import peak is mostly the RDF rebuild (`Store.bulk_extend` over 7.4 million quads), not the package. A result far above these numbers on similar data is a regression.
 
 ## Known limitations and backlog
 
 - `diff` holds both packages in memory (`read_package` plus `diff_records`).
-- The RDF rebuild peaks around 1 GiB for about 7 million quads; chunked `bulk_extend` might lower it.
+- The RDF rebuild now runs in steps of `RDF_CHUNK_RECORDS`: on the synthetic package below it peaked at 701 MiB instead of 1,403 MiB, but took about 25% longer (several `bulk_extend` calls ingest overlapping SST files). One step at 200,000 records was 1,242 MiB and barely faster.
+- A resumed run re-reads the package from the start to reach its position (hashing, not parsing); about 10% of a full pass per run.
+- `--time-budget` budgets steps only; the usage merge and re-reading up to the resume point are not budgeted.
 - `inspect` is about twice as slow as the old in-memory reader because of the on-disk key index.
-- Usage counters commit after the records, not in the same transaction (both import paths). A crash in between loses only the counter merge.
+- Usage counters commit after the records, not in the same transaction (both import paths). On the in-memory path a crash in between loses only the counter merge; a streamed import redoes it on the next run.
 - An unchanged re-import still scans and probes the whole package: no copy, but about two minutes on the reference package.
 - `IMPORT_BATCH_BYTES` counts raw line bytes; parsed Python objects take several times that.
 - The in-memory import path and `diff` still materialize; they are bounded by the streaming thresholds and by the inputs `diff` is given.

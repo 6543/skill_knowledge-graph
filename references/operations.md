@@ -20,7 +20,7 @@ with KG("project", create=True) as graph:
 
 Malformed batches, missing endpoints, property collisions, and SQL transaction failures leave existing records and text unchanged. RDF is updated after the canonical transaction commits, and its completed revision is recorded only after `Store.flush()`. If the process fails during that update, records may already be committed and the index is left marked stale. Reopen or query the graph to retry before using topology. Retrying the same merge is safe. Persistent I/O errors require fixing the storage problem first.
 
-The index is moved forward by the records a write actually touched, rather than being rebuilt whole every time. A rebuild is still used for a full replacement, for the first open of a graph whose index is missing or stale, and whenever the change covers a large enough share of the graph that the bulk path is cheaper. This is what keeps adding a single fact to a large graph a sub-second operation instead of one proportional to the whole corpus; both paths produce an identical index, which the tests assert directly.
+The index is moved forward by the records a write actually touched, rather than being rebuilt whole every time. A rebuild is still used for a full replacement, for the first open of a graph whose index is missing or stale, and whenever the change covers a large enough share of the graph that the bulk path is cheaper. This is what keeps adding a single fact to a large graph a sub-second operation instead of one proportional to the whole corpus; both paths produce an identical index, which the tests assert directly. A rebuild bulk-loads 50,000 records per step and commits a cursor after each, so its peak memory stays near one step and an interrupted rebuild resumes on the next open instead of starting over.
 
 This is recoverable consistency across two engines, not a distributed transaction. A process holding `graph.store` directly can bypass recovery; use the supported KG methods. Do not copy live database files as a backup. Use `export`, or close all writers and copy the complete graph directory. Package writes use a temporary file and atomic rename so an interrupted export does not truncate an existing package.
 
@@ -78,11 +78,11 @@ What counts:
 | Command | Counted |
 |---|---|
 | `search` | every evidence chunk and returned node, as hits |
-| `find`, `brief` | every returned node, as hits |
+| `find` | every returned node, as hits |
 | `neighbors`, `reach --node-label` | every returned node, as hits |
 | `show` | the shown node, as one read |
 
-`usage`, `export`, `stats`, validation and dry runs count nothing. Counts are buffered and written in one transaction when the graph closes, about 1.5 ms per command on the woodpecker example. `KG_USAGE=0` turns tracking off for a process. Python callers count their own use with `graph.record_use(hits=[(label, id)], reads=[...])`.
+`brief`, `usage`, `export`, `stats`, validation and dry runs count nothing. `brief` ranks older notes by use, so counting its own listing would keep whatever it shows on top for good. Counts are buffered and written in one transaction when the graph closes, about 1.5 ms per command on the woodpecker example. `KG_USAGE=0` turns tracking off for a process. Python callers count their own use with `graph.record_use(hits=[(label, id)], reads=[...])`.
 
 Aging follows TinyLFU: after `max(10,000, 10 × nodes)` events every counter is halved, rows that reach zero are deleted, and `usage_generation` increases. Counts therefore favour recent use, and the table stays bounded by what is still in use. Counters are approximate by design; a failed counter write warns on stderr and never fails the command.
 
@@ -104,7 +104,13 @@ Besides chunk text, SQLite keeps a full-text index over every non-Chunk node: la
 
 Triggers keep the chunk and node full-text indexes in step with single-row writes. A batch of at least 1,000 nodes that is also more than a quarter of the graph (a fresh import, a large source) drops them inside its transaction and rebuilds the indexes once at the end, about four times cheaper per chunk. A failed, conflicting or dry-run batch rolls back the dropped triggers with everything else.
 
-`brief` reads records directly. Its default labels are the memory labels in [modeling](modeling.md#session-memory); a node's date is the first ISO date among `observed`, `observed_at`, `found`, `date`, `updated`, `created`, else a date inside its `source` name.
+`brief` reads records directly. Its default labels are the memory labels in [modeling](modeling.md#session-memory); a node's date is the first ISO date among `observed`, `observed_at`, `found`, `date`, `updated`, `created`, else a date inside its `source` name. Its output has three parts:
+
+- `pinned`: every listed-label node whose `pinned` property is `true`, any age, newest first, each with its `label`. These are not repeated below.
+- `memory.<Label>.items`: the `--per-label` (default 10) newest unpinned notes.
+- `memory.<Label>.used`: up to `--used` (default 5) older unpinned notes with usage counters, most `reads + hits` first, each with `hits` and `reads`. Counters age (see above), so this favours notes that keep proving useful.
+
+`count` is every note of the label, pinned ones included. `pin --node LABEL:ID` sets `pinned: true` with a normal merge; `unpin` stores `pinned: false` as an explicit correction (`on_conflict="incoming"`). `note --pin` pins a new note. Under the default conflict policy two booleans in `pinned` merge as true wins, so importing a fork where the note is unpinned never drops a pin; only `unpin`, or a load or import with `--on-conflict incoming`, clears one.
 
 ## Package contract
 
@@ -155,12 +161,40 @@ A package with more than 50,000 records (`IMPORT_BATCH_RECORDS`; `import_package
 2. Checksums: every record member is hashed while it streams, before any record is parsed.
 3. Validation: each record is parsed and checked on its own; node keys, edge identities and a digest of their props go to a scratch SQLite index under `KG_HOME`, which catches conflicting duplicates and unresolved endpoints across batches. Counts, sources, labels, rels and usage rows are then compared with the manifest.
 4. Probe: records merge into the graph itself, batch by batch, inside one transaction that is always rolled back. A dry run reports from the whole probe. Otherwise the probe stops at the first batch that would change something, unless it found conflicts, which it then collects completely and rejects. If nothing would change, the import ends here: no copy, no swap. `--replace` skips the probe unless it is a dry run.
-5. Staging: verified blobs are kept, then the graph is copied (SQLite backup, RDF checkpoint) to `NAME.import-<hex>`. Records merge into the copy in batches that end at 50,000 records or 64 MiB of raw lines, with the same merge and conflict rules as `load`. Full-text triggers stay off for a large load and the indexes are rebuilt once; the RDF index follows batch by batch while the change is small next to the graph, otherwise it is rebuilt once at the end.
+5. Staging: verified blobs are kept, then the graph is copied (SQLite backup, RDF checkpoint) to `NAME.import-<hex>`. Records merge into the copy in batches that end at 50,000 records or 64 MiB of raw lines, with the same merge and conflict rules as `load`. Full-text triggers stay off for a large load and the indexes are rebuilt at the end in steps of 20,000 rows (`FTS_CHUNK_ROWS`); the RDF index follows batch by batch while the change is small next to the graph, otherwise it is rebuilt at the end in steps of 50,000 records (`RDF_CHUNK_RECORDS`).
 6. Check: the staged SQLite must pass `PRAGMA quick_check`, and no step may report it malformed (`SQLITE_CORRUPT` or `SQLITE_NOTADB`, for example during `VACUUM`). A stage that fails is renamed, together with any rollback journal, to `NAME.failed-<hex>.*`, reported with its paths, and never swapped in; the graph stays unchanged.
 7. Swap: SQLite moves first, marked so that the next open rebuilds the RDF index; then the RDF directory moves and the mark is cleared. A crash between the two moves therefore costs one rebuild, never a stale index.
 8. Usage counters merge into the graph afterwards, in batches, as in the in-memory path.
 
-Any other failure before the swap deletes the stage and leaves the graph unchanged. Leftovers of a killed import (`NAME.import-<hex>.*`, `NAME.oxi.old-<hex>`, `.NAME.scan-*`) are deleted by the next streamed import into that graph; `.failed-` stages are not. Peak memory is one batch plus the RDF rebuild, not the package. Lines are split on newline bytes only, so text with U+2028 or other Unicode line separators survives. A streamed dry run reports the first 1,000 conflicts and `conflicts_total`. Packages at or under both thresholds keep the in-memory, single-transaction path.
+Any other failure before the swap deletes the stage and leaves the graph unchanged. `.failed-` stages are never deleted automatically. Peak memory is one batch plus the RDF rebuild, not the package. Lines are split on newline bytes only, so text with U+2028 or other Unicode line separators survives. A streamed dry run reports the first 1,000 conflicts and `conflicts_total`. Packages at or under both thresholds keep the in-memory, single-transaction path.
+
+### Resuming, time budget and progress
+
+Every step of a streamed import commits its progress, so a stopped or killed import continues instead of starting over. The steps are: the checksum pass, then one batch each of validation, probe and merge, one full-text or RDF rebuild step, the stage copy, `VACUUM`, and the quick_check together with the swap. Where each stands:
+
+| Phase | Kept in |
+|---|---|
+| `scan` | the scan's key index `.NAME.scan-<hex>/keys.sqlite3`, committed with its counters after every batch (rollback journal on) |
+| `probe` | `.NAME.resume.json`: records already probed, which changed nothing or only produced conflicts, plus the conflicts so far |
+| `stage`, `merge`, `index`, `rdf`, `compact` | metadata of the stage `NAME.import-<hex>`, committed with each batch or step (`import_cursor`, `fts_cursor`, `rdf_cursor`, `import_phase`) |
+| `check`, `swap` | one step; the stage carries `import_job`, so a swap that happened is recognised |
+| `usage` | redone in full; counters merge by maximum |
+
+`.NAME.resume.json` names the job and records the package (size, modification time, manifest SHA-256), the options (`replace`, `on_conflict`, `memory_only`, batch sizes, `usage`), the graph revision when the job began, the scan result, the probe cursor and the blob report. An import continues the pending job only when all of these match and the graph is still at that revision, or already carries the job's `import_job` mark. Anything else (another package, other options, a rewritten file, a write to the graph between runs) discards the job and its files and starts over, so no write is lost at the swap. A failed import discards its job too; a stopped or killed one keeps it. Leftovers of abandoned imports (`NAME.import-<hex>.*`, `NAME.oxi.old-<hex>`, `.NAME.scan-*`) are deleted by the next streamed import into that graph, except the pending job's own. A dry run neither uses nor touches a pending job.
+
+`--time-budget SECONDS` (`time_budget=` in Python) stops a streamed import at a step boundary: a step starts only if the time left fits the longest step seen so far in its phase (or in any phase), or a size-based estimate for `VACUUM`, the copy and the quick_check. The first step of a run always starts, so every run makes progress even when one step outlasts the budget; work between steps (re-reading the package up to the resume point, the usage merge) is not budgeted, so leave a margin. A stopped import prints a report and exits with status 3:
+
+```json
+{"status": "incomplete", "resumable": true, "graph": "project", "phase": "merge",
+ "done": 302001, "total": 553998, "elapsed_s": 16.4, "package": "big.graph-skill-db",
+ "next": "run the same import again to continue"}
+```
+
+`done` and `total` count records, rows, or steps of the named phase. Rerun the identical command until it exits 0; the final report is the normal import report. Dry runs and in-memory imports ignore the budget.
+
+Progress goes to stderr as one JSON line per event, at each phase start and end and at most every 2 seconds in between: `{"progress":"import","graph":...,"phase":...,"done":...,"total":...,"elapsed_s":...,"eta_s":...}`. `eta_s` extrapolates the current phase only and is `null` until it has a rate. Phases in order: `scan`, `probe`, `stage`, `merge`, `index`, `rdf`, `compact`, `check`, `swap`, `usage`; skipped ones do not appear. Python callers pass `progress=callable`.
+
+Measured on a synthetic package of 202,001 nodes and 351,997 edges (237 MB uncompressed), 2 CPUs: an import into an empty graph took 77 s at 811 MiB peak RSS (before: 72 s, 1,493 MiB; the chunked RDF rebuild trades a few seconds for half the memory). With `--time-budget 20` it finished in 7 runs, 111 s in total, no run longer than 20.3 s.
 
 Export writes records straight from SQLite into the archive, hashing and counting as it goes, and adds the manifest last. A package over `--max-bytes` is detected once the records are written; the partial file is deleted. `inspect` runs the header, checksum and validation steps above and holds no records.
 

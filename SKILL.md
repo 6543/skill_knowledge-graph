@@ -34,7 +34,7 @@ A `.graph-skill-db` package is often the memory of earlier sessions: lessons, us
 .venv-kg/bin/python "$SKILL_ROOT/scripts/kg.py" find project --text 'git identity for patches'
 ```
 
-`brief` lists memory labels (`Lesson`, `Convention`, `Preference`, `Decision`, `Pitfall`, `SkillIssue`, `OpenQuestion`, `Finding`, `Todo`) newest first and counts every other label. Read it before planning. Before each non-trivial step, `find` (or `search`, which returns matching nodes beside chunks) with the task's key terms. A matching convention or lesson overrides habit. Name what you applied only when it changes what you do.
+`brief` covers the memory labels (`Lesson`, `Convention`, `Preference`, `Decision`, `Pitfall`, `SkillIssue`, `OpenQuestion`, `Finding`, `Todo`) and counts every other label. It lists `pinned` notes first, whatever their age, then per label the newest notes (`items`) and the older notes used most (`used`). Read all three parts before planning. Before each non-trivial step, `find` (or `search`, which returns matching nodes beside chunks) with the task's key terms. A matching convention or lesson overrides habit. Name what you applied only when it changes what you do.
 
 **While working**, record as soon as something is learned, not at the end:
 
@@ -43,6 +43,8 @@ A `.graph-skill-db` package is often the memory of earlier sessions: lessons, us
   --text 'Verify every patch series with git am in a detached worktree' \
   --supported-by Chunk:CHUNK_ID --about Skill:skill:git-patch-workflow
 ```
+
+**Pin what must never drop out of `brief`**: a rule the user keeps relying on, a correction that applies to every session, or one curated summary note that says what to read first (`--about`/`--link` to the notes it summarizes). Use `note --pin`, or `pin project --node Lesson:ID` for an existing note; `unpin` when it stops applying. Keep pins few, because every pinned note is read every session; prefer updating the summary note over pinning many. A pin survives merging a package where the note is unpinned.
 
 `note` sets `statement`, `observed` (UTC date), `source` (`session-<date>`), and an ID from the text; override with `--id`, `--source`, `--prop KEY=VALUE`, `--link REL=LABEL:ID`. Record a correction the user had to make, a failed approach with its reason, a working command sequence, a user preference, or a skill defect with a repair prompt. Do not record what the sources already say; link to their chunks instead. References are `LABEL:ID` and must already exist; a miss suggests close IDs. Re-noting the same statement is a no-op; the same ID with different text is a conflict: reword into a new ID, or pass `--on-conflict incoming` for an intended update.
 
@@ -222,7 +224,7 @@ Search includes up to eight evidence chunks, preserving their metadata. Snippets
 
 ## Usage and size
 
-The graph counts its own use: `search`, `find`, `brief`, `neighbors` and `reach` count the nodes they return as hits, and `show` counts a read. Counts are buffered and written once per command, about 25 bytes per used node; `KG_USAGE=0` turns it off. Counters halve after `max(10,000, 10 × nodes)` events, so they favour recent use. They travel in packages and merge by maximum, so re-importing never double counts.
+The graph counts its own use: `search`, `find`, `neighbors` and `reach` count the nodes they return as hits, and `show` counts a read. Counts are buffered and written once per command, about 25 bytes per used node; `KG_USAGE=0` turns it off. Counters halve after `max(10,000, 10 × nodes)` events, so they favour recent use. They travel in packages and merge by maximum, so re-importing never double counts.
 
 ```bash
 .venv-kg/bin/python "$SKILL_ROOT/scripts/kg.py" usage project --top 10
@@ -283,6 +285,8 @@ Exports use format version 4 when they carry usage counters and version 3 otherw
 **A package over the limit is never imported, inspected or exported without asking.** The error (`package exceeds max_bytes`) names the package size and the doubled limit. Ask the user whether to raise the limit to exactly that value, and say what it costs: disk space for the unpacked records and blobs, and a longer import. Only after a yes, rerun with `--max-bytes <doubled value>`. If it fails again, ask again for the next doubling. Never skip a step, pick a bigger value yourself, or raise the limit unasked.
 
 Packages with more than 50,000 records or 64 MiB of records are streamed. Import checks member checksums and validates every record against an on-disk key index. A probe then merges into the graph inside a transaction that is always rolled back: it answers `--dry-run`, rejects conflicts, and ends an import that would change nothing without copying the graph. A real change merges in batches of at most 50,000 records or 64 MiB into a staged copy, which must pass SQLite `quick_check` before it is swapped in. A conflict, an invalid record, or a crash leaves the graph as it was. A stage that fails `quick_check`, or that SQLite reports as malformed while merging, indexing or compacting, is kept as `NAME.failed-<hex>.*` for diagnosis and the import fails with "staged import is corrupt"; tell the user and do not delete it. Staging needs free disk space for one copy of the graph's SQLite store. A streamed dry run lists the first 1,000 conflicts plus `conflicts_total`. The report's `streamed` entry shows the batch size and count. Smaller packages still load in memory, in one transaction. Export and `inspect` stream too.
+
+**A large import must not outlive the host's command timeout.** Every streamed step commits its progress, so pass `--time-budget` below that timeout with a margin (for a 10-minute limit, `--time-budget 480`; for a shorter one, about 60% of it). Exit status 3 with `"status": "incomplete"` means it stopped cleanly: rerun the identical command until it exits 0. A killed run resumes the same way. Any other package or options, or a write to the graph between runs, starts the import over, so do not run `note` or `load` on that graph until it finishes. Progress arrives on stderr as JSON lines (`phase`, `done`, `total`, `eta_s`); stdout keeps the one JSON result. Do not delete `.NAME.resume.json`, `.NAME.scan-*` or `NAME.import-*` while an import is pending. A dry run ignores the budget. Details: [operations](references/operations.md#resuming-time-budget-and-progress).
 
 ## Material requiring other capabilities
 
