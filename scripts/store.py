@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -429,37 +430,33 @@ def resolve_blobs(
             continue
         if not isinstance(relative, str) or not relative or digest in blobs:
             continue
-        state, resolved = "missing", None
-        for store in stores:
-            candidate = store / digest[:2] / digest
+        # Stores first, by digest; a store file with other bytes is just skipped,
+        # while a root file with other bytes means the evidence changed.
+        candidates = itertools.chain(
+            ((store / digest[:2] / digest, False) for store in stores),
+            (
+                (candidate, True)
+                for root in roots
+                for candidate in _blob_candidates(relative, root, props.get("source"))
+            ),
+        )
+        state, found, over = "missing", None, 0
+        for candidate, from_root in candidates:
             if not candidate.is_file() or candidate.is_symlink():
                 continue
             size = candidate.stat().st_size
             if size > large_bytes and not include_large:
-                state, resolved = "oversized", size
+                state, over = "oversized", size
                 break
             if stream_sha256(candidate) == digest:
-                state, resolved = "found", candidate
+                state, found = "found", candidate
                 break
-        for root in roots if state == "missing" else ():
-            for candidate in _blob_candidates(relative, root, props.get("source")):
-                if not candidate.is_file() or candidate.is_symlink():
-                    continue
-                size = candidate.stat().st_size
-                if size > large_bytes and not include_large:
-                    state, resolved = "oversized", size
-                    break
-                if stream_sha256(candidate) != digest:
-                    state = "changed" if state == "missing" else state
-                    continue
-                state, resolved = "found", candidate
-                break
-            if state in ("found", "oversized"):
-                break
-        if state == "found":
-            blobs[digest] = resolved
+            if from_root:
+                state = "changed"
+        if found is not None:
+            blobs[digest] = found
         elif state == "oversized":
-            oversized.append({"path": relative, "size_bytes": resolved})
+            oversized.append({"path": relative, "size_bytes": over})
         elif state == "changed":
             changed.append(relative)
         else:
