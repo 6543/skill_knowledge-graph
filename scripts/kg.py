@@ -532,9 +532,7 @@ def run(args, graph):
                 target_bytes=args.target_bytes,
                 target_percent=args.target_percent,
                 apply=args.apply,
-                checkpoint=False
-                if args.no_checkpoint
-                else (args.checkpoint if args.checkpoint else True),
+                checkpoint=False if args.no_checkpoint else args.checkpoint or True,
                 lossless_only=args.lossless_only,
             )
         )
@@ -547,61 +545,7 @@ def run(args, graph):
             }
         return output(report)
     if args.command == "note":
-        props = {}
-        for item in args.prop:
-            key, sep, value = item.partition("=")
-            if not sep:
-                raise GraphValidationError(f"--prop {item!r} must be KEY=VALUE")
-            try:
-                props[key] = strict_json(value)
-            except ValueError:
-                props[key] = value
-        links = []
-        for item in args.link:
-            rel, sep, ref = item.partition("=")
-            if not sep:
-                raise GraphValidationError(f"--link {item!r} must be REL=LABEL:ID")
-            links.append((rel, ref))
-        nodes, edges = note_records(
-            args.label,
-            args.text,
-            identifier=args.id,
-            source=args.source,
-            props=props,
-            supported_by=args.supported_by,
-            about=args.about,
-            links=links,
-        )
-        if args.pin:
-            nodes[0]["props"]["pinned"] = True
-        for edge in edges:
-            if not graph.exists(edge["dst_label"], edge["dst"]):
-                hints = graph.suggest(edge["dst_label"], edge["dst"])
-                raise GraphValidationError(
-                    f"{edge['rel']} target {edge['dst_label']}:{edge['dst']} does not exist"
-                    + (f"; did you mean {', '.join(hints)}?" if hints else "")
-                )
-        stored = graph.props(nodes[0]["label"], nodes[0]["id"])
-        if stored.get("statement") == nodes[0]["props"]["statement"]:
-            # Same knowledge seen again: keep its first date and session
-            # instead of turning a repeat into a conflict.
-            for key in ("observed", "source"):
-                if (
-                    key in stored
-                    and key not in props
-                    and not (key == "source" and args.source)
-                ):
-                    nodes[0]["props"].pop(key, None)
-        result = graph.load(nodes, edges, on_conflict=args.on_conflict)
-        return output(
-            {
-                "label": nodes[0]["label"],
-                "id": nodes[0]["id"],
-                "created": result["created"],
-                "updated": result["updated"],
-                "edges": len(edges),
-            }
-        )
+        return output(note(args, graph))
     if args.command == "delete":
         refs = (
             read_refs(args.from_file)
@@ -639,10 +583,8 @@ def run(args, graph):
         return output(graph.stats())
     if args.command == "show":
         if not graph.exists(args.label, args.id):
-            hints = graph.suggest(args.label, args.id)
-            raise GraphValidationError(
-                f"no node {args.label}:{args.id}"
-                + (f"; did you mean {', '.join(hints)}?" if hints else "")
+            raise missing_node(
+                graph, args.label, args.id, f"no node {args.label}:{args.id}"
             )
         # `id` is the node's identity, not a stored property; `find` agrees.
         props = graph.props(args.label, args.id)
@@ -704,6 +646,72 @@ def run(args, graph):
     if args.command == "query":
         sparql = args.sparql if args.sparql is not None else args.file.read_text()
         return output(graph.q(sparql))
+
+
+def missing_node(graph, label: str, identifier: str, message: str):
+    """The error for a node that does not exist, with close IDs if any."""
+    hints = graph.suggest(label, identifier)
+    return GraphValidationError(
+        message + (f"; did you mean {', '.join(hints)}?" if hints else "")
+    )
+
+
+def note(args, graph) -> dict:
+    """Record one memory note; a repeat keeps its first date and session."""
+    props = {}
+    for item in args.prop:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise GraphValidationError(f"--prop {item!r} must be KEY=VALUE")
+        try:
+            props[key] = strict_json(value)
+        except ValueError:
+            props[key] = value
+    links = []
+    for item in args.link:
+        rel, sep, ref = item.partition("=")
+        if not sep:
+            raise GraphValidationError(f"--link {item!r} must be REL=LABEL:ID")
+        links.append((rel, ref))
+    nodes, edges = note_records(
+        args.label,
+        args.text,
+        identifier=args.id,
+        source=args.source,
+        props=props,
+        supported_by=args.supported_by,
+        about=args.about,
+        links=links,
+    )
+    if args.pin:
+        nodes[0]["props"]["pinned"] = True
+    for edge in edges:
+        if not graph.exists(edge["dst_label"], edge["dst"]):
+            raise missing_node(
+                graph,
+                edge["dst_label"],
+                edge["dst"],
+                f"{edge['rel']} target {edge['dst_label']}:{edge['dst']} does not exist",
+            )
+    stored = graph.props(nodes[0]["label"], nodes[0]["id"])
+    if stored.get("statement") == nodes[0]["props"]["statement"]:
+        # Same knowledge seen again: keep its first date and session
+        # instead of turning a repeat into a conflict.
+        for key in ("observed", "source"):
+            if (
+                key in stored
+                and key not in props
+                and not (key == "source" and args.source)
+            ):
+                nodes[0]["props"].pop(key, None)
+    result = graph.load(nodes, edges, on_conflict=args.on_conflict)
+    return {
+        "label": nodes[0]["label"],
+        "id": nodes[0]["id"],
+        "created": result["created"],
+        "updated": result["updated"],
+        "edges": len(edges),
+    }
 
 
 def compact_search(result: dict, width: int = 400) -> dict:
