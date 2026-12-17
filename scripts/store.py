@@ -1820,38 +1820,7 @@ class KG:
             self._check_state(stamp)
             self._prepare_usage()
             self._prepare_node_index()
-            saved = self._meta("namespace")
-            inferred = set()
-            if not saved:
-                for subject, _, obj, _ in self.store.quads_for_pattern(
-                    None, RDF_TYPE, None
-                ):
-                    match = re.fullmatch(r"(.*[:/#])([A-Za-z][A-Za-z0-9_]*)", obj.value)
-                    if match and subject.value.startswith(obj.value + "/"):
-                        inferred.add(match.group(1))
-            if len(inferred) > 1 and not saved:
-                raise GraphValidationError(
-                    "ambiguous legacy namespace; export with the original skill first"
-                )
-            if not saved and inferred and ns is not None and ns not in inferred:
-                raise GraphValidationError("namespace conflict with legacy graph")
-            if not saved and self._triple_count() and not inferred:
-                raise GraphValidationError(
-                    "cannot identify legacy namespace; export with the original skill first"
-                )
-            self.ns = (
-                saved
-                or ns
-                or next(iter(inferred), None)
-                or os.environ.get("KG_NAMESPACE", DEFAULT_NS)
-            )
-            ox.NamedNode(self.ns)
-            if any(char.isspace() or char in "<>" for char in self.ns):
-                raise GraphValidationError("invalid namespace")
-            if saved and ns is not None and saved != ns:
-                raise GraphValidationError(
-                    f"namespace conflict: this graph uses {saved!r}"
-                )
+            self.ns = self._resolve_namespace(ns)
             if not self._meta("revision"):
                 nodes, edges = self._legacy_records()
                 validate_graph(nodes, edges)
@@ -1877,6 +1846,41 @@ class KG:
         except BaseException:
             self.close()
             raise
+
+    def _resolve_namespace(self, ns: str | None) -> str:
+        """The stored namespace, else the requested one, else one inferred from
+        a legacy RDF-only graph, else the default; conflicts are errors."""
+        saved = self._meta("namespace")
+        if saved and ns is not None and saved != ns:
+            raise GraphValidationError(f"namespace conflict: this graph uses {saved!r}")
+        resolved = saved or self._new_namespace(ns)
+        ox.NamedNode(resolved)
+        if any(char.isspace() or char in "<>" for char in resolved):
+            raise GraphValidationError("invalid namespace")
+        return resolved
+
+    def _new_namespace(self, ns: str | None) -> str:
+        """The namespace of a graph that has none stored yet."""
+        inferred = set()
+        for subject, _, obj, _ in self.store.quads_for_pattern(None, RDF_TYPE, None):
+            match = re.fullmatch(r"(.*[:/#])([A-Za-z][A-Za-z0-9_]*)", obj.value)
+            if match and subject.value.startswith(obj.value + "/"):
+                inferred.add(match.group(1))
+        if len(inferred) > 1:
+            raise GraphValidationError(
+                "ambiguous legacy namespace; export with the original skill first"
+            )
+        if inferred and ns is not None and ns not in inferred:
+            raise GraphValidationError("namespace conflict with legacy graph")
+        if self._triple_count() and not inferred:
+            raise GraphValidationError(
+                "cannot identify legacy namespace; export with the original skill first"
+            )
+        return (
+            ns
+            or next(iter(inferred), None)
+            or os.environ.get("KG_NAMESPACE", DEFAULT_NS)
+        )
 
     def close(self):
         content = getattr(self, "content", None)
