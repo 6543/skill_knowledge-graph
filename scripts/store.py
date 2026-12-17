@@ -4308,6 +4308,11 @@ class KG:
         with clock.unit(self._seconds(COPY_BYTES_PER_SECOND)):
             staging = self._stage_copy(name)
             with staging.content:
+                # A graph built by an earlier streamed import still carries that
+                # stage's finished cursor and phase; this job must not inherit them.
+                staging.content.execute(
+                    "DELETE FROM metadata WHERE key IN ('import_cursor','import_phase')"
+                )
                 staging._set_meta("import_job", job["token"])
             job["staged"] = True
             self._write_job(job)

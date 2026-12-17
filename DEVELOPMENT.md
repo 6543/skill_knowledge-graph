@@ -150,6 +150,7 @@ A resumed job is valid only while the live graph's revision equals the job's bas
 - **No-op re-import copied the whole graph** (1.8 GB, 130 s). The probe avoids it.
 - **No integrity check before swap**: a stage corrupted by VACUUM would have replaced a healthy graph.
 - **Corruption raised, not reported**: `VACUUM` in `_compact_after` raised `database disk image is malformed` before `quick_check` ran; the stage was deleted and the raw `sqlite3` error escaped. Corruption errors from any stage step now count as a failed check.
+- **Stage metadata survived the swap**: the live graph kept the stage's finished `import_cursor` and `import_phase`, so the next streamed import's stage skipped the merge and indexing and reported the previous package's counts with exit 0. `_stage_open` now drops both keys from a fresh copy (`import_job` stays: resume detection needs it). Covered by a second streamed import into a graph built by one, with and without a budget.
 - `with self.content:` commits on exit. In probe mode `_merge_package` uses `contextlib.nullcontext()` instead and rolls back in `finally`; do not add a `with self.content:` inside the probe.
 - `sqlite3` opens transactions implicitly before DML; `_bulk_index_begin` issues `BEGIN` only when none is open.
 - A RocksDB directory cannot replace a non-empty directory in one rename; see `_swap_rdf`.

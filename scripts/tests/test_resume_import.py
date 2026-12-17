@@ -87,6 +87,22 @@ def test_zero_budget_makes_one_unit_per_run_and_ends_with_the_same_graph(
     assert before != expected
 
 
+def test_budgeted_import_into_a_graph_built_by_a_budgeted_import(home, tmp_path):
+    first = package_of("a", corpus(count=8), tmp_path)
+    second = package_of("b", corpus(count=16), tmp_path)
+    with KG("plain", create=True) as plain:
+        plain.import_package(first)
+        plain.import_package(second)
+        expected = snapshot(plain)
+    run_until_done("dst", first, time_budget=0)
+    reports = run_until_done("dst", second, time_budget=0)
+    assert reports[-1]["created"] > 0
+    with KG("dst") as graph:
+        assert snapshot(graph) == expected
+    assert leftovers(home) == []
+    assert state_files(home) == []
+
+
 def test_unfinished_runs_never_change_the_live_graph(home, tmp_path):
     package = package_of("src", corpus(count=12), tmp_path)
     with KG("dst", create=True) as graph:

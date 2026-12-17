@@ -205,6 +205,34 @@ def test_streamed_reimport_is_idempotent(home, tmp_path):
         assert snapshot(graph) == before
 
 
+def test_second_streamed_import_merges_after_a_streamed_import(home, tmp_path):
+    # Regression: the first swap left the stage's finished import_cursor in the
+    # live graph; the next stage copied it and merged nothing, reporting success.
+    small = package_of("a", corpus(count=10), tmp_path)
+    nodes, edges = corpus(count=20)
+    nodes.append(
+        {
+            "label": "Chunk",
+            "id": "src:doc#2",
+            "props": {"source": "src", "path": "doc.md", "text": "neutrino again"},
+        }
+    )
+    bigger = package_of("b", (nodes, edges), tmp_path)
+    with KG("plain", create=True) as plain:
+        plain.import_package(small)
+        plain.import_package(bigger)
+        expected = snapshot(plain)
+    with KG("dst", create=True) as graph:
+        graph.import_package(small, batch_records=BATCH)
+        report = graph.import_package(bigger, batch_records=BATCH)
+        assert report["nodes"] == report["unique_nodes"] == len(nodes)
+        assert report["created"] > 0
+        assert snapshot(graph) == expected
+        again = graph.import_package(bigger, batch_records=BATCH, dry_run=True)
+        assert again["created"] == again["updated"] == 0
+    assert leftovers(home) == []
+
+
 def test_streamed_replace_discards_the_old_graph(home, tmp_path):
     package = package_of("src", corpus(), tmp_path)
     with KG("plain", create=True) as plain:
