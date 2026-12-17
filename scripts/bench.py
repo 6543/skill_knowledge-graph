@@ -33,12 +33,13 @@ import statistics
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
 from store import KG, tokenize
 
 
-def probe(item: dict, graph: KG, k: int) -> dict:
+def probe(item: dict[str, Any], graph: KG, k: int) -> dict[str, Any]:
     mode = item.get("mode", "text")
     started = time.perf_counter()
     try:
@@ -168,7 +169,7 @@ def probe(item: dict, graph: KG, k: int) -> dict:
     }
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(prog="bench.py")
     parser.add_argument("graph")
     parser.add_argument("--questions", type=Path, required=True)

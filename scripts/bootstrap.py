@@ -28,7 +28,9 @@ import sqlite3
 import subprocess
 import sys
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 VENDOR = SKILL_ROOT / "vendor"
@@ -45,7 +47,7 @@ def _version(text: str) -> tuple[int, ...]:
     return tuple(int(part) for part in text.split(".") if part.isdigit())
 
 
-def platform_tags() -> dict:
+def platform_tags() -> dict[str, str]:
     libc, libc_version = platform.libc_ver()
     return {
         "system": platform.system(),
@@ -57,9 +59,12 @@ def platform_tags() -> dict:
     }
 
 
-def select_wheel(manifest: dict, tags: dict) -> dict | None:
+def select_wheel(
+    manifest: dict[str, Any], tags: dict[str, str]
+) -> dict[str, Any] | None:
     """The bundled wheel that runs on this platform, or None."""
-    for wheel in manifest.get("wheels", []):
+    wheels: list[dict[str, Any]] = manifest.get("wheels", [])
+    for wheel in wheels:
         if (
             tags["system"] == wheel["system"]
             and tags["machine"] in wheel["machines"]
@@ -164,7 +169,7 @@ def unpack_wheel(python: Path, wheel: Path) -> None:
         archive.extractall(target)
 
 
-def guidance(tags: dict) -> str:
+def guidance(tags: dict[str, str]) -> str:
     where = f"{tags['system']} {tags['machine']} {tags['libc'] or 'unknown libc'}"
     return (
         f"no network and no bundled wheel for {where}: the skill bundles pyoxigraph "
@@ -181,10 +186,10 @@ def install(
     venv: Path,
     offline: bool = False,
     python: str = sys.executable,
-    tags: dict | None = None,
-    runner=subprocess.run,
+    tags: dict[str, str] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     verify_import: bool = True,
-) -> dict:
+) -> dict[str, Any]:
     check_python()
     tags = tags or platform_tags()
     target = ensure_venv(Path(venv), python)
@@ -260,7 +265,7 @@ def install(
     }
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--venv", type=Path, default=Path(".venv-kg"))
     parser.add_argument("--offline", action="store_true", help="skip the package index")

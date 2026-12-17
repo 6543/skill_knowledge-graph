@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 from test_stream_import import (
@@ -65,7 +66,10 @@ def test_zero_budget_makes_one_unit_per_run_and_ends_with_the_same_graph(
     home, tmp_path
 ):
     package = package_of("src", corpus(count=12), tmp_path)
-    base = ([thing("mine", marker="old")], [])
+    base: tuple[list[dict[str, Any]], list[dict[str, Any]]] = (
+        [thing("mine", marker="old")],
+        [],
+    )
     expected = expected_after(package, base)
     with KG("dst", create=True) as graph:
         graph.load(*base)
@@ -137,7 +141,7 @@ def test_kill_at_any_unit_resumes_to_the_same_graph(
     package = package_of(
         "src", corpus(count=40), tmp_path, use=[("Thing", "t1"), ("Lesson", "l1")]
     )
-    base = ([thing("mine")], [])
+    base: tuple[list[dict[str, Any]], list[dict[str, Any]]] = ([thing("mine")], [])
     expected = expected_after(package, base)
     target = getattr(store, owner)
     original = getattr(target, method)
@@ -282,7 +286,7 @@ def test_dry_run_ignores_the_budget_and_keeps_a_pending_job(home, tmp_path):
 
 def test_progress_lines_cover_every_phase(home, tmp_path):
     package = package_of("src", corpus(count=40), tmp_path)
-    events = []
+    events: list[dict[str, Any]] = []
     with KG("dst", create=True) as graph:
         graph.load([thing("mine")], [])
         graph.import_package(package, batch_records=BATCH, progress=events.append)
@@ -323,9 +327,9 @@ def test_cli_time_budget_exits_3_and_prints_progress_on_stderr(
         runs += 1
         assert runs < 200
         with KG("dst", create=True) as graph:
+            code: str | int | None = 0
             try:
                 cli.run(args, graph)
-                code = 0
             except SystemExit as exit_:
                 code = exit_.code
         captured = capsys.readouterr()

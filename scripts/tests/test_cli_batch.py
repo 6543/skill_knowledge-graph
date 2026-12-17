@@ -61,12 +61,12 @@ def test_delete_from_file_previews_then_removes_in_one_transaction(home, capsys)
     assert preview["missing"] == ["Thing:nope"]
 
     with KG("g") as graph:
-        revision = int(graph._meta("revision"))
+        revision = graph._meta_int("revision")
         args = cli.build_parser().parse_args(
             ["delete", "g", "--from", str(refs), "--apply"]
         )
         cli.run(args, graph)
-        assert int(graph._meta("revision")) == revision + 1  # one transaction
+        assert graph._meta_int("revision") == revision + 1  # one transaction
         assert not graph.exists("Thing", "t399") and graph.exists("Thing", "t400")
         assert not graph.exists("Thing", "t450")
     capsys.readouterr()

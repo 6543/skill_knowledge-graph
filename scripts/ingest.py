@@ -10,10 +10,15 @@ import json
 import mimetypes
 import os
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
+
+# A neutral node or edge record, as written to the JSON(L) output.
+Record = dict[str, Any]
 
 TEXT_EXTENSIONS = {
     ".adoc",
@@ -113,24 +118,24 @@ class Chunk:
 
 
 class HTMLText(HTMLParser):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
-        self.parts = []
+        self.parts: list[str] = []
         self.ignored = 0
 
-    def handle_starttag(self, tag, attrs):
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in {"script", "style", "noscript", "svg"}:
             self.ignored += 1
         elif not self.ignored and tag in {"br", "div", "h1", "h2", "h3", "li", "p"}:
             self.parts.append("\n")
 
-    def handle_endtag(self, tag):
+    def handle_endtag(self, tag: str) -> None:
         if tag in {"script", "style", "noscript", "svg"} and self.ignored:
             self.ignored -= 1
         elif not self.ignored and tag in {"div", "h1", "h2", "h3", "li", "p"}:
             self.parts.append("\n")
 
-    def handle_data(self, data):
+    def handle_data(self, data: str) -> None:
         if not self.ignored:
             self.parts.append(data)
 
@@ -168,7 +173,7 @@ def _trim_url(url: str) -> str:
 
 def url_mentions(text: str) -> list[str]:
     """Distinct, sorted URLs in text, without surrounding punctuation or markup."""
-    found = set()
+    found: set[str] = set()
     for raw in URL.findall(text):
         url = _trim_url(raw)
         if any(character.isalnum() for character in url_host(url)):
@@ -196,11 +201,11 @@ def chunk_text(text: str, suffix: str, max_chars: int = 6000) -> list[Chunk]:
     if max_chars <= 0:
         raise ValueError("max_chars must be positive")
     lines = text.splitlines()
-    chunks = []
+    chunks: list[Chunk] = []
     buffer: list[tuple[int, str]] = []
     heading = ""
 
-    def flush():
+    def flush() -> None:
         nonlocal buffer
         kept = [index for index, (_number, value) in enumerate(buffer) if value.strip()]
         if kept:
@@ -233,11 +238,11 @@ def chunk_text(text: str, suffix: str, max_chars: int = 6000) -> list[Chunk]:
 
 
 class Builder:
-    def __init__(self):
-        self.nodes = {}
-        self.edges = {}
+    def __init__(self) -> None:
+        self.nodes: dict[tuple[str, str], Record] = {}
+        self.edges: dict[tuple[str, str, str, str, str], Record] = {}
 
-    def node(self, label: str, identifier: str, **props):
+    def node(self, label: str, identifier: str, **props: Any) -> None:
         key = (label, identifier)
         clean = {
             name: value for name, value in props.items() if value not in (None, "")
@@ -248,10 +253,16 @@ class Builder:
         self.nodes[key] = {"label": label, "id": identifier, "props": clean}
 
     def edge(
-        self, rel: str, src_label: str, src: str, dst_label: str, dst: str, **props
-    ):
+        self,
+        rel: str,
+        src_label: str,
+        src: str,
+        dst_label: str,
+        dst: str,
+        **props: Any,
+    ) -> None:
         key = (rel, src_label, src, dst_label, dst)
-        value = {
+        value: Record = {
             "rel": rel,
             "src_label": src_label,
             "src": src,
@@ -265,16 +276,16 @@ class Builder:
             raise ValueError(f"conflicting edge {key}")
         self.edges[key] = value
 
-    def output(self):
+    def output(self) -> tuple[list[Record], list[Record]]:
         return (
             [self.nodes[key] for key in sorted(self.nodes)],
             [self.edges[key] for key in sorted(self.edges)],
         )
 
 
-def discover(inputs: list[Path]):
+def discover(inputs: list[Path]) -> Iterator[tuple[Path, str]]:
     multiple = len(inputs) > 1
-    seen = set()
+    seen: set[str] = set()
     for root in sorted(path.resolve() for path in inputs):
         if not root.exists():
             raise FileNotFoundError(root)
@@ -333,7 +344,7 @@ def build_graph(
     mentions: bool = True,
     links: bool = True,
     root_name: str | None = None,
-):
+) -> tuple[list[Record], list[Record]]:
     if not inputs or not source_name or max_chars <= 0 or max_file_bytes <= 0:
         raise ValueError("inputs, source name and positive size limits are required")
     # With several inputs, document paths are prefixed by each input's own name,
@@ -447,7 +458,7 @@ def build_graph(
     return builder.output()
 
 
-def write_records(path: Path, records: list[dict], jsonl: bool):
+def write_records(path: Path, records: list[Record], jsonl: bool) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if jsonl:
         path.write_text(
@@ -464,7 +475,7 @@ def write_records(path: Path, records: list[dict], jsonl: bool):
         )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("inputs", nargs="+", type=Path)
     parser.add_argument("--source", required=True)

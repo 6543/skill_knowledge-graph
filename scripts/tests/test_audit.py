@@ -6,6 +6,7 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -42,7 +43,7 @@ def test_partial_update_preserves_properties_and_detects_conflict(kg):
 
 
 def test_json_types_survive_export_and_import(kg, tmp_path):
-    props = {
+    props: dict[str, Any] = {
         "items": [1, False, None, {"a": []}],
         "mapping": {},
         "nil": None,
@@ -203,7 +204,7 @@ def test_manifest_count_tampering_is_rejected(kg, tmp_path):
         members = {name: archive.read(name) for name in archive.namelist()}
     manifest = json.loads(members["manifest.json"])
     manifest["counts"]["nodes"] = 999
-    members["manifest.json"] = json.dumps(manifest)
+    members["manifest.json"] = json.dumps(manifest).encode()
     bad = tmp_path / "bad.graph-skill-db"
     with zipfile.ZipFile(bad, "w") as archive:
         for name, body in members.items():
@@ -230,8 +231,8 @@ def test_sql_failure_rolls_back_records_and_text(kg):
 
 def _fault(monkeypatch, kg, attribute):
     def fail(*_args, **_kwargs):
+        yield from ()  # a generator that fails on its first step
         raise RuntimeError("simulated interrupted index update")
-        yield
 
     monkeypatch.setattr(kg, attribute, fail)
 

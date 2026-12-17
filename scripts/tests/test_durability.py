@@ -156,7 +156,7 @@ def test_old_layout_is_migrated_on_open_and_import(tmp_path, monkeypatch):
 
 def test_large_loads_compact_the_file_and_small_deltas_do_not(tmp_path, monkeypatch):
     monkeypatch.setenv("KG_HOME", str(tmp_path))
-    statements = []
+    statements: list[str] = []
     with KG("g", create=True) as graph:
         graph.content.set_trace_callback(statements.append)
         graph.load(

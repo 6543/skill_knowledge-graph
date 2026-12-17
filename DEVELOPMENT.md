@@ -27,6 +27,7 @@ Decisions the user took explicitly while this version was built (2026-10-17 and 
 | (2026-12-17) Streamed imports **survive host execution timeouts**: a `--time-budget` stops cleanly at a step boundary (exit 3), and a kill mid-step resumes from the last committed step. | `_Clock`, `_resume_job`, `_run_job` |
 | (2026-12-17) Resume is **automatic on a rerun** with the same package (size, mtime, manifest digest) and options while the graph is unchanged; anything else discards the job and starts over. No `--resume` flag. | `_resume_job` |
 | (2026-12-17) Progress is reported as **JSON lines on stderr**, one per phase start/end and at most every 2 s; stdout keeps the one JSON result. No status file or status command. | `_Clock._emit`, `kg.progress_line` |
+| (2026-12-17) All Python is **strictly typed** and checked by mypy (`--strict` for the scripts, test bodies type-checked too), next to ruff; code stays **KISS**, with **strict error handling** and maintainable structure. See "Coding rules". | `mypy.ini`, `ruff.toml`, "Coding rules" |
 | (2026-12-17) `brief` keeps useful old notes: **pinned notes** (`pin`/`unpin`, `note --pin`) are always listed, and **older notes ranked by usage** (`used`) are listed beside the newest. | `KG.brief`, `KG.pin`, `_merge_pin` |
 
 Choices made while implementing those decisions, open to revision with good reason: the 64 MiB byte cap per batch (`IMPORT_BATCH_BYTES`), the rolled-back probe that answers dry runs and skips no-op imports, keeping failed stages as `.failed-` for diagnosis, and merging usage counters after the swap. From 2026-12-17: step sizes `FTS_CHUNK_ROWS` (20,000) and `RDF_CHUNK_RECORDS` (50,000); the throughput constants that estimate single steps; dry runs ignoring the budget; `brief` no longer counting its own listing as use (it ranks by use); `pinned` merging true-wins under the default conflict policy; exit status 3 for an incomplete import.
@@ -47,6 +48,7 @@ Choices made while implementing those decisions, open to revision with good reas
 | `scripts/tests/` | pytest suite; `conftest.py` puts `scripts/` on the path. |
 | `vendor/wheels/` | Offline pyoxigraph wheel, pinned by SHA-256 in `vendor/wheels.json`. |
 | `ruff.toml` | Formatter and linter settings (not used at runtime). |
+| `mypy.ini` | Type checker settings (not used at runtime): strict for the scripts, test bodies checked. |
 | `DEVELOPMENT.md` | This file. |
 
 `store.py` is ordered top-down: constants, JSON helpers, errors, blob handling, package reading (`_package_header`, `_PackageStream`, `_PackageIndex`, `_validate_stream`, `_scanned`), staging helpers, record validation, text helpers, then `KG`. Inside `KG`, comment banners mark the sections: usage, refresh, compaction, consistency, storage, write, transfer, streamed import, read, search, remove, stats.
@@ -55,13 +57,14 @@ Choices made while implementing those decisions, open to revision with good reas
 
 ```bash
 python3 scripts/bootstrap.py --venv .venv-kg
-.venv-kg/bin/pip install pytest ruff
+.venv-kg/bin/pip install pytest ruff mypy
 .venv-kg/bin/ruff format .            # format everything
 .venv-kg/bin/ruff check .             # must print "All checks passed!"
+.venv-kg/bin/mypy                     # must print "Success: no issues found"
 .venv-kg/bin/python -m pytest -q scripts/tests
 ```
 
-Run all three before handing an edit back. The baseline is clean: no lint findings, everything formatted, every test passing. `ruff.toml` pins the settings, so results do not depend on the editor's global ruff config (one machine had a much broader global rule set; that is why it is pinned). Recent ruff versions enable more rules by default than the classic `E`/`F`; the pinned file accepts that default and adds import sorting.
+Run all four before handing an edit back. The baseline is clean: no lint or type findings, everything formatted, every test passing. mypy, ruff and pytest are maintainer tools only; nothing at runtime imports them. `ruff.toml` pins the settings, so results do not depend on the editor's global ruff config (one machine had a much broader global rule set; that is why it is pinned). Recent ruff versions enable more rules by default than the classic `E`/`F`; the pinned file accepts that default and adds import sorting.
 
 `bootstrap.py` keeps its `sys.version_info < (3, 10)` check with `# noqa: UP036` on purpose: on an old Python it must print a clear message instead of failing on syntax.
 
@@ -77,6 +80,16 @@ printf '\nimport store\nstore.IMPORT_BATCH_RECORDS = 1\n' >> scripts/tests/conft
 ```
 
 Expected failures under forcing are only the tests that assert the in-memory path or exact batch sizes: `test_streamed_import_matches_the_in_memory_import`, `test_small_packages_keep_the_in_memory_path`, `test_in_memory_import_keeps_records_with_unicode_line_separators`, `test_small_packages_ignore_the_budget`, and with the byte cap also `test_streamed_import_never_materializes_the_package`. Anything else failing is a real regression.
+
+## Coding rules
+
+These hold for every change, new code and touched code alike.
+
+- **Strict typing.** Every function in `scripts/*.py` is fully annotated and `mypy` passes in strict mode (`mypy.ini` lists the scripts; add a new script there). Types are documentation that a tool checks, and they catch real bugs: the first strict pass found an IRI cache shared by two key types and `int(None)` paths behind missing metadata. Test bodies are type-checked too; tests and fixtures need no annotations. JSON-shaped data is `Json`/`Record`/`Props` (`Any` inside, validated at runtime by `_validate_node`, `_validate_edge`, `_check_props`); everything around it is typed precisely. No `# type: ignore` and no `cast` in the scripts: restructure until the types are honest. `typing_extensions` is imported only under `TYPE_CHECKING`, so it is never a runtime dependency.
+- **Linters are the gate.** `ruff format`, `ruff check` and `mypy` must be clean before a patch is done; do not loosen `ruff.toml` or `mypy.ini` to get there.
+- **KISS.** The simplest code that keeps every invariant. Prefer one helper over repeated expressions (`_ends`, `_mention_orphans`, `_meta_int`), one loop over two near-identical ones, a function that returns its result over one that prints it (`execute` returns, `run` prints). No speculative options or layers. Delete dead code; if something looks dead, check the history first: it may be a call that a refactor lost.
+- **Strict error handling.** Fail loudly and early with a specific error: `GraphValidationError` for bad input, `GraphStateError` for an inconsistent or closed graph. Never let `None` or a missing key surface later as a `TypeError` or `AttributeError` (`content`/`store` raise on a closed graph; `_meta_int` raises on missing metadata unless a default is given). Catch only the exceptions you can handle, and never swallow one silently; the one deliberate exception is usage counters in `close`, which warn on stderr.
+- **Maintainable code.** Small functions with one job and a docstring that says why; names that say what a value is; module order and section banners kept (see "Layout"). A fix brings its regression test (see "Testing conventions"), and docs change in the same patch as behaviour.
 
 ## Architecture
 
@@ -227,7 +240,7 @@ The import peak is mostly the RDF rebuild (`Store.bulk_extend` over 7.4 million 
 
 1. Read "Where the skill runs", "Decisions made by the user" and the section for the code you touch; preserve the invariants and stay under the 7 GB peak.
 2. Tests first; then code; then the forced streamed-path runs if import or package code changed.
-3. `ruff format .`, `ruff check .`, full pytest: all clean.
+3. `ruff format .`, `ruff check .`, `mypy`, full pytest: all clean (see "Coding rules").
 4. Update `SKILL.md` only for what a model using the skill must do differently; put details in `references/operations.md`; update this file for anything a maintainer must know.
 5. House style for docs: plain sentences, no em dashes, imperative mood in `SKILL.md`.
-6. Package with skill-creator (`python -m scripts.package_skill <skill-dir> <out-dir>`); remove `.pytest_cache`, `.ruff_cache` and `__pycache__` first, because the packager includes them.
+6. Package with skill-creator (`python -m scripts.package_skill <skill-dir> <out-dir>`); remove `.pytest_cache`, `.ruff_cache`, `.mypy_cache` and `__pycache__` first, because the packager includes them.

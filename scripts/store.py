@@ -18,11 +18,32 @@ import tempfile
 import time
 import zipfile
 from collections import Counter, deque
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import IO, TYPE_CHECKING, Any, NoReturn, TypeAlias
 from urllib.parse import quote, unquote
 
 import pyoxigraph as ox
+
+if TYPE_CHECKING:  # typing.Self needs Python 3.11; this import never runs
+    from typing_extensions import Self
+
+# JSON values and neutral records are JSON-shaped data whose fields are checked
+# at runtime (`_validate_node`, `_validate_edge`, `_check_props`), so their
+# contents are typed as Any; everything around them is typed precisely.
+Json: TypeAlias = Any
+Record: TypeAlias = dict[str, Any]
+Props: TypeAlias = dict[str, Any]
+Report: TypeAlias = dict[str, Any]
+Job: TypeAlias = dict[str, Any]
+NodeRef: TypeAlias = tuple[str, str]
+EdgeIdentity: TypeAlias = tuple[str, str, str, str, str]
+# (kind, key, property, stored value, incoming value); restored from JSON as lists.
+Conflict: TypeAlias = tuple[Any, ...]
+Removed: TypeAlias = list[tuple[str, Record]]
+Changed: TypeAlias = list[tuple[str, Record | None, Record]]
+Term: TypeAlias = ox.NamedNode | ox.BlankNode | ox.Literal | ox.Triple
 
 DEFAULT_NS = os.environ.get("KG_NAMESPACE", "urn:kg:")
 RDF_TYPE = ox.NamedNode("http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
@@ -91,7 +112,7 @@ BLOB_NAME = re.compile(r"^[0-9a-f]{64}$")
 LARGE_BLOB_BYTES = 100 * 1024 * 1024
 
 
-def canonical(value):
+def canonical(value: Json) -> str:
     return json.dumps(
         value,
         sort_keys=True,
@@ -101,7 +122,7 @@ def canonical(value):
     )
 
 
-def same_json(a, b) -> bool:
+def same_json(a: Json, b: Json) -> bool:
     """`canonical(a) == canonical(b)` for JSON values, without serializing.
 
     Types must match exactly (True is not 1, 1 is not 1.0) and floats compare by
@@ -115,11 +136,11 @@ def same_json(a, b) -> bool:
         return len(a) == len(b) and all(map(same_json, a, b))
     if type(a) is float:
         return repr(a) == repr(b)
-    return a == b
+    return bool(a == b)
 
 
-def strict_json(value):
-    def pairs(items):
+def strict_json(value: str | bytes) -> Json:
+    def pairs(items: list[tuple[str, Json]]) -> dict[str, Json]:
         result = {}
         for key, item in items:
             if key in result:
@@ -127,7 +148,7 @@ def strict_json(value):
             result[key] = item
         return result
 
-    def invalid(value):
+    def invalid(value: str) -> NoReturn:
         raise GraphValidationError(f"non-finite JSON number {value}")
 
     return json.loads(value, object_pairs_hook=pairs, parse_constant=invalid)
@@ -295,7 +316,7 @@ NODE_TRIGGERS = (
     """,
 )
 FTS_TRIGGER_NAMES = tuple(
-    re.search(r"EXISTS (\w+)", sql).group(1) for sql in CHUNK_TRIGGERS + NODE_TRIGGERS
+    re.findall(r"EXISTS (\w+)", sql)[0] for sql in CHUNK_TRIGGERS + NODE_TRIGGERS
 )
 # Below this many incoming nodes, per-row trigger indexing is cheap enough.
 BULK_INDEX_MIN = 1000
@@ -316,7 +337,7 @@ class PackageTooLargeError(GraphValidationError):
     time, so the error carries the exact value to ask for.
     """
 
-    def __init__(self, size: int, limit: int, hint: str = ""):
+    def __init__(self, size: int, limit: int, hint: str = "") -> None:
         self.size = size
         self.limit = limit
         self.next_limit = limit * 2
@@ -354,7 +375,7 @@ def graph_home() -> Path:
     return Path(os.environ.get("KG_HOME", ".kg"))
 
 
-def _blob_candidates(relative: str, root: Path, source=None):
+def _blob_candidates(relative: str, root: Path, source: Json = None) -> Iterator[Path]:
     """A record's path is relative to one ingest root, with or without its name.
 
     A root may also be a parent holding several sources, each in a directory
@@ -374,7 +395,9 @@ def _blob_candidates(relative: str, root: Path, source=None):
 SET_PROPERTIES = {("node", "Source", "roots")}
 
 
-def _merge_set_prop(kind, record, prop, current, value):
+def _merge_set_prop(
+    kind: str, record: Record, prop: str, current: Json, value: Json
+) -> list[str] | None:
     """Union for set-valued provenance props; None means normal conflict rules."""
     if (kind, record.get("label"), prop) not in SET_PROPERTIES:
         return None
@@ -390,7 +413,7 @@ def _merge_set_prop(kind, record, prop, current, value):
 PIN_PROP = "pinned"
 
 
-def _merge_pin(prop, current, value):
+def _merge_pin(prop: str, current: Json, value: Json) -> bool | None:
     """A pin set on either side survives a merge; None means normal rules.
 
     Only an explicit correction (`on_conflict="incoming"`, as `unpin` does)
@@ -402,12 +425,12 @@ def _merge_pin(prop, current, value):
 
 
 def resolve_blobs(
-    nodes,
-    roots,
+    nodes: Iterable[Record],
+    roots: Iterable[str | Path],
     large_bytes: int = LARGE_BLOB_BYTES,
     include_large: bool = False,
-    stores=(),
-) -> dict:
+    stores: Iterable[str | Path] = (),
+) -> Report:
     """Locate the raw files behind Artifact records under the given roots.
 
     Matching is content addressed: a candidate path only counts when its
@@ -469,12 +492,14 @@ def resolve_blobs(
     }
 
 
-def skipped_blobs(manifest: dict) -> dict:
+def skipped_blobs(manifest: dict[str, Any]) -> Report:
     available = manifest.get("blobs") or {}
     return {"extracted": 0, "bytes": 0, "available": len(available)}
 
 
-def _copy_verified(stream, target_file, digest: str, block: int = 1 << 20) -> int:
+def _copy_verified(
+    stream: IO[bytes], target_file: IO[bytes], digest: str, block: int = 1 << 20
+) -> int:
     """Copy stream to target_file while hashing; raise if the digest differs."""
     hasher = hashlib.sha256()
     size = 0
@@ -487,7 +512,7 @@ def _copy_verified(stream, target_file, digest: str, block: int = 1 << 20) -> in
     return size
 
 
-def extract_blobs(package: str | Path, blob_dir: str | Path) -> dict:
+def extract_blobs(package: str | Path, blob_dir: str | Path) -> Report:
     """Unpack the package's object store into a sharded content-addressed tree.
 
     Every member is verified against its own name before it lands on disk, so a
@@ -536,7 +561,7 @@ PACKAGE_ERRORS = (
 )
 
 
-def _package_error(path, exc) -> GraphValidationError:
+def _package_error(path: str | Path, exc: BaseException) -> GraphValidationError:
     """A package problem as a validation error; validation errors pass through."""
     if isinstance(exc, GraphValidationError):
         return exc
@@ -550,7 +575,9 @@ def _check_package_path(path: Path, max_bytes: int) -> None:
         raise GraphValidationError(f"{path}: not a zip archive")
 
 
-def _package_header(archive: zipfile.ZipFile, path: Path, max_bytes: int):
+def _package_header(
+    archive: zipfile.ZipFile, path: Path, max_bytes: int
+) -> tuple[dict[str, Any], bool]:
     """Validate everything but the record members; returns (manifest, has_usage).
 
     Cheap: only the manifest is read. Member bytes are checked against it by
@@ -623,7 +650,7 @@ def _package_header(archive: zipfile.ZipFile, path: Path, max_bytes: int):
     return manifest, has_usage
 
 
-def _check_member(manifest: dict, name: str, size: int, digest: str) -> None:
+def _check_member(manifest: dict[str, Any], name: str, size: int, digest: str) -> None:
     """Compare a member's byte count and SHA-256 with the manifest (version 2+)."""
     if manifest["version"] < 2:
         return
@@ -647,7 +674,7 @@ class _PackageStream:
     passes is caught before anything is swapped in.
     """
 
-    def __init__(self, path: str | Path, max_bytes: int):
+    def __init__(self, path: str | Path, max_bytes: int) -> None:
         self.path = Path(path)
         _check_package_path(self.path, max_bytes)
         try:
@@ -667,10 +694,10 @@ class _PackageStream:
             (USAGE_MEMBER,) if self.has_usage else ()
         )
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, *exc: object) -> None:
         self.archive.close()
 
     def large(self, batch_records: int) -> bool:
@@ -685,7 +712,7 @@ class _PackageStream:
             or size > IMPORT_BATCH_BYTES
         )
 
-    def lines(self, name: str):
+    def lines(self, name: str) -> Iterator[tuple[int, bytes]]:
         """Yield (line number, raw bytes); checks byte count and digest at the end."""
         digest = hashlib.sha256()
         size = 0
@@ -702,7 +729,7 @@ class _PackageStream:
             for _ in self.lines(name):
                 pass
 
-    def _parsed(self, name: str, skip: int = 0):
+    def _parsed(self, name: str, skip: int = 0) -> Iterator[tuple[Json, int]]:
         """Yield (record, raw line size) for every nonblank line.
 
         The first `skip` records are read and hashed but not parsed: a resumed
@@ -720,12 +747,12 @@ class _PackageStream:
             except ValueError as exc:
                 raise GraphValidationError(f"{name}:{number}: {exc}") from exc
 
-    def records(self, name: str, skip: int = 0):
+    def records(self, name: str, skip: int = 0) -> Iterator[Json]:
         return (record for record, _size in self._parsed(name, skip))
 
     def batches(
         self, name: str, records: int, max_bytes: int | None = None, skip: int = 0
-    ):
+    ) -> Iterator[list[Json]]:
         """Lists of records, each ending at `records` items or `max_bytes` raw bytes."""
         max_bytes = IMPORT_BATCH_BYTES if max_bytes is None else max_bytes
         batch, used = [], 0
@@ -745,17 +772,19 @@ _CANONICAL = json.JSONEncoder(
 ).encode
 
 
-def _props_digest(props: dict) -> bytes:
+def _props_digest(props: Props) -> bytes:
     """Equal digests exactly when `same_json` holds, short enough to keep on disk."""
     return hashlib.blake2b(_CANONICAL(props).encode(), digest_size=16).digest()
 
 
-def _ends(edge: dict) -> tuple[tuple[str, str], tuple[str, str]]:
+def _ends(edge: Record) -> tuple[tuple[str, str], tuple[str, str]]:
     """An edge's (source, destination) node references."""
     return (edge["src_label"], edge["src"]), (edge["dst_label"], edge["dst"])
 
 
-def _mention_orphans(doomed: set, incident: dict) -> set:
+def _mention_orphans(
+    doomed: set[NodeRef], incident: dict[NodeRef, list[Record]]
+) -> set[NodeRef]:
     """Mention nodes left with no edge to anything outside `doomed`."""
     return {
         end
@@ -781,7 +810,7 @@ class _PackageIndex:
     killed scan leaves the last committed state, and it can be reopened.
     """
 
-    def __init__(self, path: Path, durable: bool = False):
+    def __init__(self, path: Path, durable: bool = False) -> None:
         self.db = sqlite3.connect(path)
         self.db.executescript(
             f"""
@@ -803,7 +832,7 @@ class _PackageIndex:
     def close(self) -> None:
         self.db.close()
 
-    def add(self, table: str, key: str, digest: bytes, *extra) -> bool:
+    def add(self, table: str, key: str, digest: bytes, *extra: object) -> bool:
         """Record a key; False if it was already there with other props."""
         values = (key, digest, *extra)
         marks = ",".join("?" * len(values))
@@ -814,7 +843,7 @@ class _PackageIndex:
         stored = self.db.execute(
             f"SELECT digest FROM {table} WHERE key=?", (key,)
         ).fetchone()
-        return stored[0] == digest
+        return bool(stored[0] == digest)
 
     def memory(self, key: str) -> bool | None:
         """Whether a package node is a memory note; None if it is not in the package."""
@@ -831,13 +860,13 @@ class _PackageIndex:
         )
 
     def count(self, sql: str) -> int:
-        return self.db.execute(sql).fetchone()[0]
+        return int(self.db.execute(sql).fetchone()[0])
 
-    def saved(self) -> dict | None:
+    def saved(self) -> dict[str, Any] | None:
         row = self.db.execute("SELECT value FROM state WHERE name='scan'").fetchone()
         return json.loads(row[0]) if row else None
 
-    def save(self, state: dict) -> None:
+    def save(self, state: dict[str, Any]) -> None:
         """Commit the keys added so far together with the scan state."""
         self.db.execute(
             "INSERT OR REPLACE INTO state VALUES ('scan', ?)", (json.dumps(state),)
@@ -854,7 +883,14 @@ class _Validator:
 
     MEMBERS = ("nodes.jsonl", "edges.jsonl", USAGE_MEMBER)
 
-    def __init__(self, package, index, memory_only=False, collect=False, state=None):
+    def __init__(
+        self,
+        package: _PackageStream,
+        index: _PackageIndex,
+        memory_only: bool = False,
+        collect: bool = False,
+        state: dict[str, Any] | None = None,
+    ) -> None:
         self.package, self.index, self.memory_only = package, index, memory_only
         state = state or {}
         self.verified = state.get("verified", False)
@@ -867,9 +903,12 @@ class _Validator:
         self.labels = Counter(state.get("labels", {}))
         self.rels = Counter(state.get("rels", {}))
         self.sources = set(state.get("sources", ()))
-        self.kept = ([], [], []) if collect else None
+        # Parsed (nodes, edges, usage rows), when the caller wants them back.
+        self.kept: tuple[list[Json], list[Json], list[Json]] | None = (
+            ([], [], []) if collect else None
+        )
 
-    def state(self) -> dict:
+    def state(self) -> dict[str, Any]:
         return {
             "verified": self.verified,
             "member": self.member,
@@ -883,7 +922,7 @@ class _Validator:
             "sources": sorted(self.sources),
         }
 
-    def node(self, node) -> None:
+    def node(self, node: Json) -> None:
         if self.kept is not None:
             self.kept[0].append(node)
         label, identifier, props = _validate_node(self.nodes, node)
@@ -902,7 +941,7 @@ class _Validator:
         self.sources |= KG._owners({"props": props})
         self.nodes += 1
 
-    def edge(self, edge) -> None:
+    def edge(self, edge: Json) -> None:
         if self.kept is not None:
             self.kept[1].append(edge)
         identity, props = _validate_edge(self.edges, edge)
@@ -921,7 +960,7 @@ class _Validator:
         self.rels[identity[0]] += 1
         self.edges += 1
 
-    def usage(self, row) -> None:
+    def usage(self, row: Json) -> None:
         _check_usage_row(row)
         self.usage_rows += 1
         if self.kept is not None:
@@ -946,10 +985,10 @@ class _Validator:
         ):
             raise GraphValidationError(f"{USAGE_MEMBER}: row count mismatch")
 
-    def handler(self, position: int):
+    def handler(self, position: int) -> Callable[[Json], None]:
         return (self.node, self.edge, self.usage)[position]
 
-    def result(self) -> dict:
+    def result(self) -> Report:
         return {
             "nodes": self.nodes,
             "edges": self.edges,
@@ -959,7 +998,12 @@ class _Validator:
         }
 
 
-def _validate_stream(package, index, memory_only=False, collect=False):
+def _validate_stream(
+    package: _PackageStream,
+    index: _PackageIndex,
+    memory_only: bool = False,
+    collect: bool = False,
+) -> Report:
     """Every package check, one record at a time against a key index on disk.
 
     Returns record counts; with `memory_only`, also fills the index with the
@@ -979,7 +1023,13 @@ def _validate_stream(package, index, memory_only=False, collect=False):
     return validator.result()
 
 
-def _scan_resumable(package, index, memory_only, batch, clock) -> dict:
+def _scan_resumable(
+    package: _PackageStream,
+    index: _PackageIndex,
+    memory_only: bool,
+    batch: int,
+    clock: _Clock,
+) -> Report:
     """`_validate_stream` in committed steps of `batch` records under `clock`.
 
     The checksum pass and every step commit their state to the durable index,
@@ -1021,7 +1071,13 @@ def _scan_resumable(package, index, memory_only, batch, clock) -> dict:
 
 
 @contextlib.contextmanager
-def _scanned(package, memory_only=False, collect=False, directory=None, prefix=None):
+def _scanned(
+    package: _PackageStream,
+    memory_only: bool = False,
+    collect: bool = False,
+    directory: str | Path | None = None,
+    prefix: str | None = None,
+) -> Iterator[tuple[_PackageIndex, Report]]:
     """Verify and validate a package; yields (key index, scan) while both are live."""
     with tempfile.TemporaryDirectory(prefix=prefix, dir=directory) as work:
         index = _PackageIndex(Path(work) / "keys.sqlite3")
@@ -1036,7 +1092,7 @@ def _scanned(package, memory_only=False, collect=False, directory=None, prefix=N
             index.close()
 
 
-def _seal_chunks(nodes) -> None:
+def _seal_chunks(nodes: Iterable[Record]) -> None:
     """Check and record each Chunk's text digest, in place."""
     for node in nodes:
         props = node.get("props") or {}
@@ -1053,20 +1109,20 @@ def _seal_chunks(nodes) -> None:
 class _Conflicts:
     """The first `keep` conflicts and a count of all, so memory stays bounded."""
 
-    def __init__(self, keep: int):
+    def __init__(self, keep: int) -> None:
         self.keep = keep
-        self.kept: list = []
+        self.kept: list[Conflict] = []
         self.total = 0
 
-    def append(self, conflict) -> None:
+    def append(self, conflict: Conflict) -> None:
         self.total += 1
         if len(self.kept) < self.keep:
             self.kept.append(conflict)
 
-    def state(self) -> dict:
+    def state(self) -> dict[str, Any]:
         return {"kept": [list(c) for c in self.kept], "total": self.total}
 
-    def restore(self, state: dict | None) -> None:
+    def restore(self, state: dict[str, Any] | None) -> None:
         if state:
             self.kept = [tuple(c) for c in state["kept"]]
             self.total = state["total"]
@@ -1079,9 +1135,11 @@ class _OutOfTime(BaseException):
     failed import must keep a stopped one's committed steps.
     """
 
-    def __init__(self, report: dict):
+    def __init__(self, report: Report) -> None:
         super().__init__(report["phase"])
         self.report = report
+        # Where a stopped probe got to; set by the probe that raised it.
+        self.cursor: dict[str, Any] | None = None
 
 
 class _Clock:
@@ -1093,7 +1151,12 @@ class _Clock:
     every run makes progress even when one step outlasts the budget.
     """
 
-    def __init__(self, graph: str, budget: float | None = None, emit=None):
+    def __init__(
+        self,
+        graph: str,
+        budget: float | None = None,
+        emit: Callable[[Report], None] | None = None,
+    ) -> None:
         if budget is not None and (
             isinstance(budget, bool)
             or not isinstance(budget, (int, float))
@@ -1104,8 +1167,10 @@ class _Clock:
         self.graph, self.budget, self.emit = graph, budget, emit
         self.start = time.monotonic()
         self.steps = 0
-        self.longest: dict[str, float] = {}
-        self.phase, self.done, self.total = None, 0, 0
+        # The longest step per phase; None before the first `begin`.
+        self.longest: dict[str | None, float] = {}
+        self.phase: str | None = None
+        self.done, self.total = 0, 0
         self.phase_start, self.phase_done, self.last = self.start, 0, 0.0
 
     def elapsed(self) -> float:
@@ -1125,7 +1190,7 @@ class _Clock:
         self._emit(force=True)
 
     @contextlib.contextmanager
-    def unit(self, estimate: float | None = None):
+    def unit(self, estimate: float | None = None) -> Iterator[None]:
         if self.budget is not None and self.steps:
             if estimate is None:
                 estimate = self.longest.get(
@@ -1139,7 +1204,7 @@ class _Clock:
         self.longest[self.phase] = max(self.longest.get(self.phase, 0.0), took)
         self.steps += 1
 
-    def report(self) -> dict:
+    def report(self) -> Report:
         return {
             "progress": "import",
             "graph": self.graph,
@@ -1215,12 +1280,14 @@ def _swap_rdf(staged: Path, target: Path, token: str) -> None:
     shutil.rmtree(old, ignore_errors=True)
 
 
-def _short(value, width: int = 80) -> str:
+def _short(value: Json, width: int = 80) -> str:
     text = canonical(value)
     return text if len(text) <= width else text[: width - 3] + "..."
 
 
-def conflict_message(conflicts, shown: int = 20, total: int | None = None) -> str:
+def conflict_message(
+    conflicts: Sequence[Conflict], shown: int = 20, total: int | None = None
+) -> str:
     """One readable error for every conflicting field in a rejected batch.
 
     `total` counts conflicts beyond the ones listed, when only some were kept.
@@ -1251,7 +1318,7 @@ def stream_sha256(path: Path, block: int = 1 << 20) -> str:
     return digest.hexdigest()
 
 
-def read_records(path: str | Path):
+def read_records(path: str | Path) -> Iterator[Json]:
     """Read a JSON array or newline-delimited JSON records."""
     path = Path(path)
     if path.suffix.lower() == ".jsonl":
@@ -1271,7 +1338,9 @@ def read_records(path: str | Path):
     yield from value
 
 
-def write_records(path: str | Path, records, jsonl: bool | None = None) -> int:
+def write_records(
+    path: str | Path, records: Iterable[Json], jsonl: bool | None = None
+) -> int:
     """Write neutral records. JSONL is chosen from the suffix unless forced."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1298,7 +1367,7 @@ def write_records(path: str | Path, records, jsonl: bool | None = None) -> int:
 _NAMES_OK: set[str] = set()
 
 
-def _check_name(kind: str, value) -> str:
+def _check_name(kind: str, value: object) -> str:
     # A batch repeats the same few labels, relations and property names many
     # thousands of times; remembering the valid ones skips the regex.
     if type(value) is str and value in _NAMES_OK:
@@ -1316,7 +1385,7 @@ def _check_name(kind: str, value) -> str:
     return value
 
 
-def _check_props(owner: str, props) -> dict:
+def _check_props(owner: str, props: Json) -> Props:
     if props is None:
         return {}
     if not isinstance(props, dict):
@@ -1328,7 +1397,7 @@ def _check_props(owner: str, props) -> dict:
                 f"{owner}: 'id' is reserved; rename the property"
             )
 
-    def check(value):
+    def check(value: Json) -> None:
         kind = type(value)
         if kind is str:
             value.encode("utf-8")  # rejects lone surrogates
@@ -1358,7 +1427,7 @@ def _check_props(owner: str, props) -> dict:
     return props
 
 
-def _validate_node(index: int, node) -> tuple[str, str, dict]:
+def _validate_node(index: int, node: Json) -> tuple[str, str, Props]:
     """Check one node on its own; returns its label, id and props."""
     if not isinstance(node, dict):
         raise GraphValidationError(f"node {index}: expected an object")
@@ -1401,7 +1470,7 @@ def _validate_node(index: int, node) -> tuple[str, str, dict]:
     return label, identifier, props
 
 
-def _validate_edge(index: int, edge) -> tuple[tuple, dict]:
+def _validate_edge(index: int, edge: Json) -> tuple[EdgeIdentity, Props]:
     """Check one edge on its own; returns its identity and props."""
     if not isinstance(edge, dict):
         raise GraphValidationError(f"edge {index}: expected an object")
@@ -1421,20 +1490,26 @@ def _validate_edge(index: int, edge) -> tuple[tuple, dict]:
     return identity, _check_props(f"edge {index}", edge.get("props"))
 
 
-def _missing_endpoint(index: int, identity: tuple, role: str) -> GraphValidationError:
+def _missing_endpoint(
+    index: int, identity: EdgeIdentity, role: str
+) -> GraphValidationError:
     label, identifier = identity[1:3] if role == "source" else identity[3:5]
     return GraphValidationError(
         f"edge {index} {identity[0]}: missing endpoint {role} {label}:{identifier}"
     )
 
 
-def validate_graph(nodes, edges, resolve=None) -> dict:
+def validate_graph(
+    nodes: Iterable[Json],
+    edges: Iterable[Json],
+    resolve: Callable[[str, str], bool] | None = None,
+) -> Report:
     """Validate names, duplicates, properties, and every edge endpoint.
 
     `resolve` lets a merge accept endpoints that already live in the store, so a
     later batch can attach to facts an earlier batch loaded.
     """
-    known: dict[tuple[str, str], str] = {}
+    known: dict[NodeRef, Props] = {}
     node_count = 0
     for index, node in enumerate(nodes):
         label, identifier, props = _validate_node(index, node)
@@ -1450,7 +1525,7 @@ def validate_graph(nodes, edges, resolve=None) -> dict:
 
     edge_count = 0
     resolved = 0
-    edge_seen = {}
+    edge_seen: dict[EdgeIdentity, Props] = {}
     for index, edge in enumerate(edges):
         identity, props = _validate_edge(index, edge)
         if identity in edge_seen and not same_json(edge_seen[identity], props):
@@ -1473,7 +1548,7 @@ def validate_graph(nodes, edges, resolve=None) -> dict:
     return result
 
 
-def literal(value):
+def literal(value: Json) -> ox.Literal:
     if value is None or isinstance(value, (list, dict)):
         return ox.Literal(canonical(value), datatype=JSON_TYPE)
     if isinstance(value, bool):
@@ -1485,11 +1560,13 @@ def literal(value):
     return ox.Literal(str(value))
 
 
-def _term_value(term):
+def _term_value(term: Term | None) -> Json:
     if isinstance(term, ox.Literal) and term.datatype == JSON_TYPE:
         return json.loads(term.value)
     if term is None:
         return None
+    if isinstance(term, ox.Triple):
+        return str(term)  # RDF-star results have no single value
     value = term.value
     datatype = getattr(getattr(term, "datatype", None), "value", "") or ""
     if datatype.endswith("#boolean"):
@@ -1548,7 +1625,7 @@ DATE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 NODE_TEXT_LIMIT = 4000
 
 
-def _strings(value):
+def _strings(value: Json) -> Iterator[str]:
     if isinstance(value, str):
         yield value[:NODE_TEXT_LIMIT]
     elif isinstance(value, list):
@@ -1559,7 +1636,7 @@ def _strings(value):
             yield from _strings(item)
 
 
-def node_summary(props: dict, width: int = 200) -> str:
+def node_summary(props: Props, width: int = 200) -> str:
     for name in SUMMARY_PROPS:
         value = props.get(name)
         if isinstance(value, str) and value.strip():
@@ -1568,7 +1645,7 @@ def node_summary(props: dict, width: int = 200) -> str:
     return ""
 
 
-def node_date(props: dict) -> str:
+def node_date(props: Props) -> str:
     for name in DATE_PROPS:
         value = props.get(name)
         if isinstance(value, str) and DATE.match(value):
@@ -1599,12 +1676,12 @@ def note_records(
     text: str,
     identifier: str | None = None,
     source: str | None = None,
-    props: dict | None = None,
-    supported_by=(),
-    about=(),
-    links=(),
+    props: Props | None = None,
+    supported_by: Iterable[str] = (),
+    about: Iterable[str] = (),
+    links: Iterable[tuple[str, str]] = (),
     today: str | None = None,
-):
+) -> tuple[list[Record], list[Record]]:
     """Neutral records for one piece of session knowledge plus its links.
 
     `links` holds (REL, "LABEL:ID") pairs for any other relation.
@@ -1642,7 +1719,7 @@ def note_records(
     return [node], edges
 
 
-def _check_usage_entry(declared) -> None:
+def _check_usage_entry(declared: Json) -> None:
     if not isinstance(declared, dict) or any(
         type(declared.get(k)) is not int or declared[k] < 0
         for k in ("rows", "since", "generation")
@@ -1650,7 +1727,7 @@ def _check_usage_entry(declared) -> None:
         raise GraphValidationError("invalid manifest usage entry")
 
 
-def _check_usage_row(row) -> None:
+def _check_usage_row(row: Json) -> None:
     if (
         not isinstance(row, dict)
         or set(row) != USAGE_ROW_KEYS
@@ -1660,12 +1737,14 @@ def _check_usage_row(row) -> None:
         raise GraphValidationError(f"{USAGE_MEMBER}: invalid row {row!r}"[:200])
 
 
-def _usage_entry(manifest: dict) -> dict:
+def _usage_entry(manifest: dict[str, Any]) -> dict[str, int]:
     """The manifest's usage entry; a package without one counts as generation 0."""
     return manifest.get("usage") or {"generation": 0, "since": usage_day()}
 
 
-def _write_member(archive: zipfile.ZipFile, name: str, lines) -> tuple:
+def _write_member(
+    archive: zipfile.ZipFile, name: str, lines: Iterable[str]
+) -> tuple[int, int, str]:
     """Stream lines into a new archive member; returns (lines, bytes, sha256)."""
     digest = hashlib.sha256()
     count = size = 0
@@ -1679,7 +1758,13 @@ def _write_member(archive: zipfile.ZipFile, name: str, lines) -> tuple:
     return count, size, digest.hexdigest()
 
 
-def diff_records(a_nodes, a_edges, b_nodes, b_edges, top: int = 20) -> dict:
+def diff_records(
+    a_nodes: Iterable[Record],
+    a_edges: Iterable[Record],
+    b_nodes: Iterable[Record],
+    b_edges: Iterable[Record],
+    top: int = 20,
+) -> Report:
     """Compare two record sets (packages or graphs) before merging them.
 
     Reports per-label/per-relation counts only in A, only in B, and differing;
@@ -1688,7 +1773,9 @@ def diff_records(a_nodes, a_edges, b_nodes, b_edges, top: int = 20) -> dict:
     one side refreshed a source and the other did not.
     """
 
-    def index(nodes, edges):
+    def index(
+        nodes: Iterable[Record], edges: Iterable[Record]
+    ) -> tuple[dict[NodeRef, Props], dict[EdgeIdentity, Props]]:
         return (
             {(n["label"], n["id"]): n.get("props") or {} for n in nodes},
             {
@@ -1703,10 +1790,12 @@ def diff_records(a_nodes, a_edges, b_nodes, b_edges, top: int = 20) -> dict:
     an, ae = index(a_nodes, a_edges)
     bn, be = index(b_nodes, b_edges)
 
-    def counts(keys):
+    def counts(keys: Iterable[tuple[str, ...]]) -> dict[str, int]:
         return dict(sorted(Counter(key[0] for key in keys).items()))
 
-    def memory(x, y):
+    def memory(
+        x: dict[NodeRef, Props], y: dict[NodeRef, Props]
+    ) -> list[dict[str, str]]:
         found = [
             {
                 "label": k[0],
@@ -1718,7 +1807,7 @@ def diff_records(a_nodes, a_edges, b_nodes, b_edges, top: int = 20) -> dict:
         ]
         return found[:top]
 
-    versions: dict[tuple, set] = {}
+    versions: dict[tuple[Json, Json], set[str]] = {}
     for side in (an, bn):
         for key, props in side.items():
             if key[0] == "Document" and not props.get("outdated"):
@@ -1757,12 +1846,16 @@ def diff_records(a_nodes, a_edges, b_nodes, b_edges, top: int = 20) -> dict:
     }
 
 
-def _load_mode(replace: bool, source) -> str:
+def _load_mode(replace: bool, source: str | None) -> str:
     return "replace" if replace else "merge" if source is None else "replace_source"
 
 
 class _DryRun(Exception):
-    """Raised inside a transaction to roll a preview back."""
+    """Raised inside a transaction to roll a preview back; carries its report."""
+
+    def __init__(self, report: Report) -> None:
+        super().__init__("dry run")
+        self.report = report
 
 
 class KG:
@@ -1772,7 +1865,7 @@ class KG:
         ns: str | None = None,
         create: bool = False,
         clock: _Clock | None = None,
-    ):
+    ) -> None:
         if not isinstance(name, str) or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name
         ):
@@ -1786,25 +1879,31 @@ class KG:
         # it, one import/export round trip silently dropped every blob.
         self.blob_path = self.home / "blobs" / name
         self.file = self.graph_path
-        rdf_existed = self.graph_path.exists()
         if not create and not (self.graph_path.exists() or self.content_path.exists()):
             raise FileNotFoundError(f"no graph {name!r} at {self.home}")
         self.graph_path.parent.mkdir(parents=True, exist_ok=True)
         self.content_path.parent.mkdir(parents=True, exist_ok=True)
-        # Acquire the exclusive graph lock before touching SQLite.
-        self.store = ox.Store(str(self.graph_path))
-        self.content = None
         self.track_usage = os.environ.get("KG_USAGE", "1") != "0"
-        self._usage_buffer: dict[int, list[int]] = {}
-        self._iri_cache: dict[tuple[str, str], ox.NamedNode] = {}
         # A streamed import's clock, for steps reached through hooks tests patch.
         self._clock = clock
+        self._store: ox.Store | None = None
+        self._content: sqlite3.Connection | None = None
+        self._open(ns)
+
+    def _open(self, ns: str | None = None) -> None:
+        """Open both stores; also reopens the graph after a swap replaced its files."""
+        rdf_existed = self.graph_path.exists()
+        # Acquire the exclusive graph lock before touching SQLite.
+        self._store = ox.Store(str(self.graph_path))
+        self._usage_buffer: dict[int, list[int]] = {}
+        self._iri_cache: dict[NodeRef, ox.NamedNode] = {}
+        self._term_cache: dict[str, ox.NamedNode] = {}
         try:
             stamp = self._state_stamp()
             if stamp is not None and not self.content_path.exists():
                 raise self._state_error(None, stamp)
-            self.content = sqlite3.connect(self.content_path)
-            self.content.row_factory = sqlite3.Row
+            self._content = sqlite3.connect(self.content_path)
+            self._content.row_factory = sqlite3.Row
             self._prepare_content()
             # Keys are stored once: a rowid table with a (kind, key) primary key
             # kept every key twice, in the table and again in its index.
@@ -1839,10 +1938,24 @@ class KG:
             if not rdf_existed:
                 with self.content:
                     self._set_meta("rdf_revision", "0")
-            self._ensure_rdf(clock)
+            self._ensure_rdf(self._clock)
         except BaseException:
             self.close()
             raise
+
+    @property
+    def content(self) -> sqlite3.Connection:
+        """The SQLite store; using a closed graph is an error, not a None."""
+        if self._content is None:
+            raise GraphStateError(f"graph {self.name!r} is closed")
+        return self._content
+
+    @property
+    def store(self) -> ox.Store:
+        """The RDF index; using a closed graph is an error, not a None."""
+        if self._store is None:
+            raise GraphStateError(f"graph {self.name!r} is closed")
+        return self._store
 
     def _resolve_namespace(self, ns: str | None) -> str:
         """The stored namespace, else the requested one, else one inferred from
@@ -1879,39 +1992,47 @@ class KG:
             or os.environ.get("KG_NAMESPACE", DEFAULT_NS)
         )
 
-    def close(self):
-        content = getattr(self, "content", None)
-        if content is not None:
+    def close(self) -> None:
+        if self._content is not None:
             try:
                 self._flush_usage()
             except sqlite3.Error as exc:
                 # Counters are approximate by design; never fail a command on them.
                 print(f"warning: usage counters not saved: {exc}", file=sys.stderr)
-            content.close()
-            self.content = None
-        if getattr(self, "store", None) is not None:
-            self.store.flush()
-            self.store = None
+            self._content.close()
+            self._content = None
+        if self._store is not None:
+            self._store.flush()
+            self._store = None
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def _meta(self, key):
+    def _meta(self, key: str) -> str | None:
         row = self.content.execute(
             "SELECT value FROM metadata WHERE key=?", (key,)
         ).fetchone()
         return row[0] if row else None
 
-    def _set_meta(self, key, value):
+    def _meta_int(self, key: str, default: int | None = None) -> int:
+        """An integer metadata value; a missing one without default is an error."""
+        value = self._meta(key)
+        if value is not None:
+            return int(value)
+        if default is None:
+            raise GraphStateError(f"graph {self.name!r}: metadata {key!r} is missing")
+        return default
+
+    def _set_meta(self, key: str, value: object) -> None:
         self.content.execute(
             "INSERT OR REPLACE INTO metadata VALUES (?,?)", (key, str(value))
         )
 
     @staticmethod
-    def _key(kind, record):
+    def _key(kind: str, record: Record) -> str:
         fields = (
             ("label", "id")
             if kind == "node"
@@ -1920,7 +2041,7 @@ class KG:
         return canonical([record[field] for field in fields])
 
     @staticmethod
-    def _stored_form(kind, record):
+    def _stored_form(kind: str, record: Record) -> Record:
         """The record as written to `records`.
 
         Chunk text lives once, in the `chunks` table that the full-text index
@@ -1940,7 +2061,7 @@ class KG:
             }
         return record
 
-    def _hydrate(self, record):
+    def _hydrate(self, record: Record) -> Record:
         """Return a record with Chunk text restored from the `chunks` table."""
         if record.get("label") != "Chunk":
             return record
@@ -1972,7 +2093,9 @@ class KG:
             if self._meta("usage_since") is None:
                 self._set_meta("usage_since", usage_day())
 
-    def record_use(self, hits=(), reads=()) -> None:
+    def record_use(
+        self, hits: Iterable[NodeRef] = (), reads: Iterable[NodeRef] = ()
+    ) -> None:
         """Count (label, id) pairs a caller returned (hits) or opened (reads).
 
         Counts are buffered and written in one transaction when the graph closes,
@@ -2014,12 +2137,12 @@ class KG:
                 "reads = reads + excluded.reads, day = excluded.day",
                 rows,
             )
-            total = int(self._meta("usage_events") or 0) + events
+            total = self._meta_int("usage_events", 0) + events
             # The threshold is never below USAGE_HALVE_MIN, so the node count it
             # needs is only taken once that floor is reached.
             if total >= USAGE_HALVE_MIN and total >= self._usage_halve_at():
                 self._halve_usage()
-                generation = int(self._meta("usage_generation") or 0) + 1
+                generation = self._meta_int("usage_generation", 0) + 1
                 self._set_meta("usage_generation", generation)
                 total = 0
             self._set_meta("usage_events", total)
@@ -2032,7 +2155,7 @@ class KG:
             keys[usage_key(label, identifier)] = (label, identifier)
         return keys
 
-    def usage_rows(self) -> list[dict]:
+    def usage_rows(self) -> list[Record]:
         """Counters of existing nodes as portable rows, sorted by label and ID."""
         keys = self._node_keys()
         rows = []
@@ -2052,13 +2175,15 @@ class KG:
                 )
         return sorted(rows, key=lambda row: (row["label"], row["id"]))
 
-    def _usage_meta(self) -> dict:
+    def _usage_meta(self) -> dict[str, int]:
         return {
-            "since": int(self._meta("usage_since")),
-            "generation": int(self._meta("usage_generation") or 0),
+            "since": self._meta_int("usage_since"),
+            "generation": self._meta_int("usage_generation", 0),
         }
 
-    def _merge_usage(self, rows, incoming: dict, replace: bool = False) -> int:
+    def _merge_usage(
+        self, rows: Iterable[Record], incoming: dict[str, int], replace: bool = False
+    ) -> int:
         """Merge counters by maximum, so re-importing a package never double counts.
 
         Two sessions that branched from one package can each lose the other's
@@ -2092,7 +2217,7 @@ class KG:
             self._set_meta("usage_since", min(local["since"], incoming["since"]))
         return len(merged)
 
-    def usage_report(self, top: int = 10) -> dict:
+    def usage_report(self, top: int = 10) -> Report:
         """Where use concentrates and which stored text nobody touched.
 
         Reading the report is not use: it records nothing.
@@ -2104,7 +2229,7 @@ class KG:
             )
         }
         keys = self._node_keys()
-        labels: dict[str, dict] = {}
+        labels: dict[str, dict[str, int]] = {}
         for key, (label, _) in keys.items():
             entry = labels.setdefault(
                 label, {"nodes": 0, "used": 0, "hits": 0, "reads": 0}
@@ -2115,8 +2240,8 @@ class KG:
                 entry["hits"] += counters[key][0]
                 entry["reads"] += counters[key][1]
         text = {"bytes": 0, "used_bytes": 0, "cold_bytes": 0}
-        sources: dict[str, dict] = {}
-        documents: dict[str, dict] = {}
+        sources: dict[str, dict[str, Any]] = {}
+        documents: dict[str, dict[str, Any]] = {}
         for identifier, repository, path, document, size in self.content.execute(
             "SELECT id, repository, path, document_id, length(CAST(text AS BLOB)) "
             "FROM chunks"
@@ -2181,7 +2306,7 @@ class KG:
                 "enabled": self.track_usage,
                 "since": day_iso(meta["since"]),
                 "generation": meta["generation"],
-                "events_since_halving": int(self._meta("usage_events") or 0),
+                "events_since_halving": self._meta_int("usage_events", 0),
                 "halve_at": self._usage_halve_at(),
                 "rows": len(counters),
             },
@@ -2198,13 +2323,13 @@ class KG:
     def refresh_source(
         self,
         source: str,
-        nodes,
-        edges=(),
+        nodes: Iterable[Record],
+        edges: Iterable[Record] = (),
         apply: bool = False,
         superseded_by: str | None = None,
-        bookkeeping_rels=(),
+        bookkeeping_rels: Iterable[str] = (),
         on_conflict: str = "incoming",
-    ) -> dict:
+    ) -> Report:
         """Bring one source up to a fresh ingest without losing cited evidence.
 
         `load --source` drops everything the source owns, including versions
@@ -2234,8 +2359,8 @@ class KG:
             for n in self._records_raw("node")
         }
         stored_edges = list(self._records_raw("edge"))
-        incident: dict[tuple, list] = {}
-        chunks_of: dict[tuple, list] = {}
+        incident: dict[NodeRef, list[Record]] = {}
+        chunks_of: dict[NodeRef, list[NodeRef]] = {}
         contained = set()
         for edge in stored_edges:
             src, dst = _ends(edge)
@@ -2264,7 +2389,7 @@ class KG:
         # An unchanged document keeps its ID (it is derived from the file's
         # bytes), but re-chunking it (another extractor or chunk size) yields new
         # chunk IDs: the chunks the batch no longer attaches to it are stale too.
-        fresh_chunks: dict[tuple, set] = {}
+        fresh_chunks: dict[NodeRef, set[NodeRef]] = {}
         for edge in edges:
             if edge["rel"] == "HAS_CHUNK":
                 src, dst = _ends(edge)
@@ -2291,8 +2416,9 @@ class KG:
         if superseded_by is not None:
             marks["superseded_by"] = superseded_by
 
-        def prepare():
-            removed, changed = [], []
+        def prepare() -> tuple[Removed, Changed]:
+            removed: Removed = []
+            changed: Changed = []
             for member in sorted(doomed):
                 record = self._record("node", list(member))
                 if record:
@@ -2380,11 +2506,17 @@ class KG:
             stored = 0
         return stored / text if text and stored else 1.3
 
-    def _keep_value(self, counters, key, since, today) -> float:
+    def _keep_value(
+        self,
+        counters: dict[int, tuple[int, int, int]],
+        key: int,
+        since: int,
+        today: int,
+    ) -> float:
         hits, reads, day = counters.get(key, (0, 0, since))
         return (1 + 4 * reads + hits) * math.exp(-(today - day) / USAGE_DECAY_DAYS)
 
-    def _compaction_plan(self, today: int) -> dict:
+    def _compaction_plan(self, today: int) -> Report:
         nodes = {
             (n["label"], n["id"]): n.get("props") or {}
             for n in self._records_raw("node")
@@ -2396,11 +2528,11 @@ class KG:
                 "SELECT h, hits, reads, day FROM usage"
             )
         }
-        since = int(self._meta("usage_since") or today)
+        since = self._meta_int("usage_since", today)
         memory = {node for node in nodes if node[0] in MEMORY_LABELS}
         evidence = set()
-        chunks_of: dict[tuple, list] = {}
-        incident: dict[tuple, list] = {}
+        chunks_of: dict[NodeRef, list[NodeRef]] = {}
+        incident: dict[NodeRef, list[Record]] = {}
         for edge in edges:
             src, dst = _ends(edge)
             incident.setdefault(src, []).append(edge)
@@ -2432,7 +2564,7 @@ class KG:
             if node[0] == "Document" and props.get("outdated")
         }
         in_outdated = {c for doc in outdated for c in chunks_of.get(doc, [])}
-        level1 = []
+        level1: list[dict[str, Any]] = []
         for (label, identifier), props in nodes.items():
             node = (label, identifier)
             if label != "Chunk" or identifier not in sizes or node in protected:
@@ -2452,7 +2584,7 @@ class KG:
                 }
             )
         level1.sort(key=lambda item: (item["rank"], item["node"]))
-        level2 = []
+        level2: list[dict[str, Any]] = []
         for doc in sorted(outdated):
             group = [doc, *chunks_of.get(doc, [])]
             if any(member in protected for member in group):
@@ -2486,7 +2618,7 @@ class KG:
             },
         }
 
-    def _records_raw(self, kind):
+    def _records_raw(self, kind: str) -> Iterator[Record]:
         """Records as stored (Chunk text not hydrated): cheap full scans."""
         for row in self.content.execute(
             "SELECT value FROM records WHERE kind=? ORDER BY key", (kind,)
@@ -2499,13 +2631,17 @@ class KG:
                 self.content.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
         self.content.execute("VACUUM")
 
-    def _evict_text(self, chosen, today: int) -> None:
-        base = self._meta("revision")
-        changed = []
+    def _evict_text(self, chosen: Iterable[Report], today: int) -> None:
+        base = self._meta_int("revision")
+        changed: Changed = []
         with self.content:
             for item in chosen:
                 label, identifier = item["node"]
                 previous = self._record("node", [label, identifier])
+                if previous is None:
+                    raise GraphStateError(
+                        f"Chunk {identifier} vanished while compacting"
+                    )
                 props = {k: v for k, v in previous["props"].items() if k != "text"}
                 props["evicted"] = day_iso(today)
                 current = {**previous, "props": props}
@@ -2515,7 +2651,7 @@ class KG:
                     (self.node_iri(label, identifier).value,),
                 )
                 changed.append(("node", previous, current))
-            self._set_meta("revision", int(base) + 1)
+            self._set_meta("revision", base + 1)
         self._apply_rdf_delta(base, [], changed)
 
     def compact(
@@ -2526,7 +2662,7 @@ class KG:
         checkpoint: bool | str | Path = True,
         lossless: bool = True,
         lossless_only: bool = False,
-    ) -> dict:
+    ) -> Report:
         """Reduce stored size by at least a target; only ever on explicit request.
 
         Level 0 is lossless (VACUUM, full-text index merge). Level 1 evicts the
@@ -2552,14 +2688,13 @@ class KG:
         self._flush_usage()
         today = usage_day()
         before = self.store_bytes()
-        goal = (
-            target_bytes
-            if target_bytes is not None
-            else math.ceil(before * target_percent / 100)
-        )
+        if target_percent is not None:
+            goal = math.ceil(before * target_percent / 100)
+        elif target_bytes is not None:
+            goal = target_bytes
         page_size = self.content.execute("PRAGMA page_size").fetchone()[0]
         free = self.content.execute("PRAGMA freelist_count").fetchone()[0] * page_size
-        levels = [
+        levels: list[dict[str, Any]] = [
             {
                 "level": 0,
                 "action": "vacuum and merge full-text indexes",
@@ -2636,7 +2771,7 @@ class KG:
                 }
             if chosen1:
                 self._evict_text(chosen1, today)
-            if chosen2:
+            if chosen2 and plan:
                 doomed = {member for item in chosen2 for member in item["group"]}
                 orphans = _mention_orphans(doomed, plan["incident"])
                 self.delete(nodes=sorted(doomed | orphans))
@@ -2651,7 +2786,7 @@ class KG:
             "levels": levels,
             "protected": plan["protected"] if plan else None,
             # Few days of counters means the ranking is mostly by size: say so.
-            "usage_days": today - int(self._meta("usage_since") or today),
+            "usage_days": today - self._meta_int("usage_since", today),
             "checkpoint": saved_checkpoint,
         }
 
@@ -2660,10 +2795,11 @@ class KG:
         for quad in self.store.quads_for_pattern(
             None, STATE_REVISION, None, STATE_GRAPH
         ):
-            return int(quad.object.value)
+            if isinstance(quad.object, ox.Literal):
+                return int(quad.object.value)
         return None
 
-    def _stamp_state(self, revision) -> None:
+    def _stamp_state(self, revision: int | str) -> None:
         self._clear_state_stamp(flush=False)
         self.store.add(
             ox.Quad(STATE_GRAPH, STATE_REVISION, ox.Literal(int(revision)), STATE_GRAPH)
@@ -2677,7 +2813,7 @@ class KG:
         if flush:
             self.store.flush()
 
-    def _state_error(self, revision, stamp) -> GraphStateError:
+    def _state_error(self, revision: str | None, stamp: int | str) -> GraphStateError:
         return GraphStateError(
             f"graph {self.name!r}: its SQLite content (revision {revision or 'none'}) "
             f"is older than its RDF index (revision {stamp}). The content file "
@@ -2688,7 +2824,7 @@ class KG:
             "chunk text."
         )
 
-    def _check_state(self, stamp) -> None:
+    def _check_state(self, stamp: int | None) -> None:
         """Refuse to open a graph whose SQLite store went backwards.
 
         Opening it anyway would show an empty or partial graph and, on the next
@@ -2771,7 +2907,7 @@ class KG:
             self._set_meta("chunk_text_store", "chunks")
         return bool(stripped)
 
-    def _put(self, kind, record, key=None):
+    def _put(self, kind: str, record: Record, key: str | None = None) -> None:
         key = key or self._key(kind, record)
         self.content.execute(
             "INSERT OR REPLACE INTO records VALUES (?,?,?)",
@@ -2780,7 +2916,7 @@ class KG:
         if kind == "node":
             self._index_node(key, record)
 
-    def _unput(self, kind, record):
+    def _unput(self, kind: str, record: Record) -> None:
         key = self._key(kind, record)
         self.content.execute("DELETE FROM records WHERE kind=? AND key=?", (kind, key))
         if kind == "node":
@@ -2827,7 +2963,7 @@ class KG:
                     self._index_node(row[0], json.loads(row[1]))
         self.content.commit()
 
-    def _index_node(self, key, record):
+    def _index_node(self, key: str, record: Record) -> None:
         # The label is part of the key, so a Chunk key never has an index row.
         if record["label"] == "Chunk":
             return
@@ -2841,7 +2977,7 @@ class KG:
             (key, record["label"], record["id"], name, text),
         )
 
-    def _label_rows(self, label: str, column: str):
+    def _label_rows(self, label: str, column: str) -> sqlite3.Cursor:
         """`column` of every node with this label, in key order.
 
         A node key is the canonical JSON of [label, id], and labels are safe
@@ -2854,16 +2990,16 @@ class KG:
             (f'["{label}",', f'["{label}"-'),
         )
 
-    def _record(self, kind, key):
+    def _record(self, kind: str, key: list[str]) -> Record | None:
         row = self.content.execute(
             "SELECT value FROM records WHERE kind=? AND key=?", (kind, canonical(key))
         ).fetchone()
         return self._hydrate(json.loads(row[0])) if row else None
 
-    def _records(self, kind):
+    def _records(self, kind: str) -> Iterator[Record]:
         return map(self._hydrate, self._records_raw(kind))
 
-    def _ensure_rdf(self, clock: _Clock | None = None):
+    def _ensure_rdf(self, clock: _Clock | None = None) -> None:
         """Rebuild the RDF index from SQLite unless it reflects the revision.
 
         SQLite records are authoritative. The rebuild bulk-loads
@@ -2872,7 +3008,7 @@ class KG:
         next open, before a query can observe it. Adding a quad twice is
         harmless, so a step cut short is simply repeated.
         """
-        revision = self._meta("revision")
+        revision = str(self._meta_int("revision"))
         if self._meta("rdf_revision") == revision:
             return
         clock = clock or _Clock(self.name)
@@ -2923,7 +3059,7 @@ class KG:
             self.content.execute("DELETE FROM metadata WHERE key='rdf_cursor'")
         clock.finish()
 
-    def _rdf_chunk(self, kind: str, rows) -> None:
+    def _rdf_chunk(self, kind: str, rows: Iterable[tuple[str, str]]) -> None:
         """Bulk-load the quads of stored (key, value) rows and make them durable."""
         self.store.bulk_extend(
             quad
@@ -2934,12 +3070,12 @@ class KG:
 
     def _term(self, name: str) -> ox.NamedNode:
         """`ns + name` as an IRI; the few distinct names repeat on every record."""
-        term = self._iri_cache.get(name)
+        term = self._term_cache.get(name)
         if term is None:
-            term = self._iri_cache[name] = ox.NamedNode(self.ns + name)
+            term = self._term_cache[name] = ox.NamedNode(self.ns + name)
         return term
 
-    def _record_quads(self, kind, record):
+    def _record_quads(self, kind: str, record: Record) -> Iterator[ox.Quad]:
         """The quads one neutral record contributes. Distinct records never share a
         quad, which is what makes removing a record's quads safe on its own."""
         if kind == "node":
@@ -2966,7 +3102,9 @@ class KG:
             for prop, value in record["props"].items():
                 yield ox.Quad(fact, self._term("_edge_prop_" + prop), literal(value))
 
-    def _apply_rdf_delta(self, base_revision, removed, changed):
+    def _apply_rdf_delta(
+        self, base_revision: int, removed: Removed, changed: Changed
+    ) -> None:
         """Bring the RDF index forward by the records this write actually touched.
 
         A full rebuild after every write makes the cost of adding one fact
@@ -2984,12 +3122,12 @@ class KG:
         if (len(removed) + len(changed)) * RDF_DELTA_RATIO > total:
             return self._ensure_rdf()
         self._apply_quads(removed, changed)
-        self._stamp_state(self._meta("revision"))
+        self._stamp_state(self._meta_int("revision"))
         self.store.flush()
         with self.content:
             self._set_meta("rdf_revision", self._meta("revision"))
 
-    def _apply_quads(self, removed, changed) -> None:
+    def _apply_quads(self, removed: Removed, changed: Changed) -> None:
         """Replace the quads of removed and changed records; stamps nothing."""
         for kind, record in removed:
             for quad in self._record_quads(kind, record):
@@ -3097,7 +3235,7 @@ class KG:
             )
         return iri
 
-    def edge_iri(self, edge: dict) -> ox.NamedNode:
+    def edge_iri(self, edge: Record) -> ox.NamedNode:
         identity = {
             key: edge[key] for key in ("rel", "src_label", "src", "dst_label", "dst")
         }
@@ -3109,7 +3247,7 @@ class KG:
     def iri(self, label: str, identifier: str) -> str:
         return f"<{self.node_iri(label, identifier).value}>"
 
-    def decode(self, iri) -> str:
+    def decode(self, iri: ox.NamedNode | str) -> str:
         value = iri.value if hasattr(iri, "value") else str(iri).strip("<>")
         return unquote(value.rsplit("/", 1)[-1])
 
@@ -3124,7 +3262,7 @@ class KG:
 
     # ------------------------------------------------------------------- write
     @staticmethod
-    def _owners(record):
+    def _owners(record: Record) -> set[str]:
         props = record.get("props", {})
         return {
             props[k]
@@ -3132,10 +3270,10 @@ class KG:
             if isinstance(props.get(k), str) and props[k]
         }
 
-    def clear(self):
+    def clear(self) -> Report:
         return self.load([], [], replace=True)
 
-    def _drop_source(self, source):
+    def _drop_source(self, source: str) -> Report:
         removed = set()
         removed_records = []
         # Removed records only feed the RDF delta, which never needs chunk text.
@@ -3162,30 +3300,30 @@ class KG:
         }
 
     @staticmethod
-    def _report(result):
+    def _report(result: Report) -> Report:
         return {key: value for key, value in result.items() if key != "removed_records"}
 
-    def drop_source(self, source):
+    def drop_source(self, source: str) -> Report:
         if not isinstance(source, str) or not source:
             raise GraphValidationError("source must be a non-empty string")
-        base = self._meta("revision")
+        base = self._meta_int("revision")
         with self.content:
             result = self._drop_source(source)
-            self._set_meta("revision", int(base) + 1)
+            self._set_meta("revision", base + 1)
         self._apply_rdf_delta(base, result["removed_records"], [])
         self._compact_after(len(result["removed_records"]))
         return self._report(result)
 
     def load(
         self,
-        nodes,
-        edges,
+        nodes: Iterable[Json],
+        edges: Iterable[Json],
         replace: bool = False,
         source: str | None = None,
         on_conflict: str = "error",
         dry_run: bool = False,
-        _prepare=None,
-    ) -> dict:
+        _prepare: Callable[[], tuple[Removed, Changed]] | None = None,
+    ) -> Report:
         """Commit a complete additive batch; conflicting fields require an explicit policy.
 
         Source refresh and replacement are explicit destructive operations. The
@@ -3223,7 +3361,7 @@ class KG:
                     raise GraphValidationError(
                         "source refresh batch contains another Source"
                     )
-        base_revision = self._meta("revision")
+        base_revision = self._meta_int("revision")
         try:
             report = self._load_transaction(
                 nodes,
@@ -3236,7 +3374,7 @@ class KG:
                 validation,
             )
         except _DryRun as preview:
-            return preview.args[0]
+            return preview.report
         (
             written,
             changed,
@@ -3258,19 +3396,19 @@ class KG:
 
     def _load_transaction(
         self,
-        nodes,
-        edges,
-        replace,
-        source,
-        on_conflict,
-        dry_run,
-        prepare=None,
-        validation=None,
-    ):
+        nodes: list[Record],
+        edges: list[Record],
+        replace: bool,
+        source: str | None,
+        on_conflict: str,
+        dry_run: bool,
+        prepare: Callable[[], tuple[Removed, Changed]] | None = None,
+        validation: Report | None = None,
+    ) -> tuple[int, int, int, int, Removed, Changed, Report]:
         written = changed = created = updated = 0
         removed_records = []
         changed_records = []
-        base_revision = self._meta("revision")
+        base_revision = self._meta_int("revision")
         with self.content:
             if replace:
                 changed += self.content.execute(
@@ -3296,7 +3434,7 @@ class KG:
                 )
             bulk = self._bulk_index_begin(len(nodes), replace)
             changed_before = changed
-            conflicts = []
+            conflicts: list[Conflict] = []
             for kind, records in (("node", nodes), ("edge", edges)):
                 made, renewed, chunks = self._merge_records(
                     kind, records, on_conflict, conflicts, changed_records
@@ -3331,7 +3469,7 @@ class KG:
             if bulk:
                 self._bulk_index_end(rebuild=changed > changed_before)
             if changed:
-                self._set_meta("revision", int(base_revision) + 1)
+                self._set_meta("revision", base_revision + 1)
         return (
             written,
             changed,
@@ -3342,7 +3480,14 @@ class KG:
             validation,
         )
 
-    def _merge_records(self, kind, records, on_conflict, conflicts, changed_records):
+    def _merge_records(
+        self,
+        kind: str,
+        records: Iterable[Record],
+        on_conflict: str,
+        conflicts: list[Conflict] | _Conflicts,
+        changed_records: Changed | None,
+    ) -> tuple[int, int, int]:
         """Merge records of one kind inside the caller's open transaction.
 
         Conflicting fields are appended to `conflicts` and left as stored; the
@@ -3359,7 +3504,9 @@ class KG:
             previous = self._hydrate(json.loads(row[0])) if row else None
             props = dict(previous.get("props", {})) if previous else {}
             for prop, value in (incoming.get("props") or {}).items():
-                merged = _merge_set_prop(kind, incoming, prop, props.get(prop), value)
+                merged: Json = _merge_set_prop(
+                    kind, incoming, prop, props.get(prop), value
+                )
                 if merged is None and on_conflict == "error":
                     merged = _merge_pin(prop, props.get(prop), value)
                 if merged is not None:
@@ -3507,7 +3654,7 @@ class KG:
                 span,
             )
 
-    def _write_chunk(self, node):
+    def _write_chunk(self, node: Record) -> None:
         props = node.get("props", {})
         subject = self.node_iri("Chunk", node["id"]).value
         self.content.execute("DELETE FROM chunks WHERE node_iri=?", (subject,))
@@ -3550,17 +3697,17 @@ class KG:
         return re.sub(r"[^\w]+", " ", f"{path or ''} {heading or ''}").strip()
 
     # ---------------------------------------------------------------- transfer
-    def _legacy_records(self):
+    def _legacy_records(self) -> tuple[list[Record], list[Record]]:
         """Rebuild the neutral node and edge records from the two stores."""
         types: dict[str, str] = {}
         for subject, _, obj, _ in self.store.quads_for_pattern(None, RDF_TYPE, None):
             if obj.value.startswith(self.ns):
                 types[subject.value] = obj.value.removeprefix(self.ns)
 
-        nodes: dict[str, dict] = {}
-        edges: dict[tuple, dict] = {}
-        fact_props: dict[str, dict] = {}
-        fact_parts: dict[str, dict] = {}
+        nodes: dict[str, Record] = {}
+        edges: dict[tuple[str, str, str], Record] = {}
+        fact_props: dict[str, Props] = {}
+        fact_parts: dict[str, dict[str, str]] = {}
         edge_prefix = self.ns + "_edge_prop_"
 
         for subject, predicate, obj, _ in self.store.quads_for_pattern(
@@ -3631,10 +3778,10 @@ class KG:
         )
         return node_list, edge_list
 
-    def export_records(self):
+    def export_records(self) -> tuple[list[Record], list[Record]]:
         return list(self._records("node")), list(self._records("edge"))
 
-    def _record_lines(self, kind):
+    def _record_lines(self, kind: str) -> Iterator[str]:
         """Canonical JSON of every record, as `export_records` would serialize it.
 
         Stored rows already are that canonical text. Only a Chunk whose text
@@ -3654,12 +3801,12 @@ class KG:
         self,
         path: str | Path,
         max_bytes: int = MAX_PACKAGE_BYTES,
-        raw_roots=(),
+        raw_roots: Iterable[str | Path] = (),
         blobs: bool = True,
         large_bytes: int = LARGE_BLOB_BYTES,
         include_large: bool = False,
         usage: bool = True,
-    ) -> dict:
+    ) -> Report:
         """Atomically export portable neutral records in a ZIP container.
 
         Referenced raw files are carried alongside the records as a
@@ -3699,7 +3846,9 @@ class KG:
         if usage_rows:
             members[USAGE_MEMBER] = map(canonical, usage_rows)
 
-        def counted(kind):  # the first key element is the label or relation
+        def counted(
+            kind: str,
+        ) -> dict[str, int]:  # the first key element is the label or relation
             rows = self.content.execute(
                 "SELECT json_extract(key, '$[0]'), COUNT(*) FROM records "
                 "WHERE kind=? GROUP BY 1",
@@ -3788,30 +3937,40 @@ class KG:
 
     @staticmethod
     def read_package(
-        path: str | Path, max_bytes: int = MAX_PACKAGE_BYTES, with_usage: bool = False
-    ):
+        path: str | Path, max_bytes: int = MAX_PACKAGE_BYTES
+    ) -> tuple[dict[str, Any], list[Record], list[Record]]:
         """Validate a package and load it into memory.
 
-        Returns (manifest, nodes, edges[, usage rows]); `check_package` validates
-        without holding the records.
+        Returns (manifest, nodes, edges); `check_package` validates without
+        holding the records.
         """
+        manifest, nodes, edges, _usage_rows = KG._read_package(path, max_bytes)
+        return manifest, nodes, edges
+
+    @staticmethod
+    def _read_package(
+        path: str | Path, max_bytes: int
+    ) -> tuple[dict[str, Any], list[Record], list[Record], list[Record]]:
+        """`read_package` plus the usage rows."""
         with (
             _PackageStream(path, max_bytes) as package,
             _scanned(package, collect=True) as (_index, scan),
         ):
             nodes, edges, usage_rows = scan["records"]
-            if with_usage:
-                return package.manifest, nodes, edges, usage_rows
-            return package.manifest, nodes, edges
+            return package.manifest, nodes, edges, usage_rows
 
     @staticmethod
-    def check_package(path: str | Path, max_bytes: int = MAX_PACKAGE_BYTES):
+    def check_package(
+        path: str | Path, max_bytes: int = MAX_PACKAGE_BYTES
+    ) -> tuple[dict[str, Any], dict[str, int]]:
         """Validate a package in bounded memory; returns (manifest, record counts)."""
         with _PackageStream(path, max_bytes) as package, _scanned(package) as (_, scan):
             counts = {key: scan[key] for key in ("nodes", "edges", "usage_rows")}
             return package.manifest, counts
 
-    def _summary(self, validation, mode, created, updated, written) -> dict:
+    def _summary(
+        self, validation: Report, mode: str, created: int, updated: int, written: int
+    ) -> Report:
         """The report of a committed load or import."""
         return {
             **validation,
@@ -3827,7 +3986,16 @@ class KG:
             "content_store": str(self.content_path),
         }
 
-    def _import_report(self, result, path, manifest, kept, blob_dir, usage, **extra):
+    def _import_report(
+        self,
+        result: Report,
+        path: str | Path,
+        manifest: dict[str, Any],
+        kept: Report,
+        blob_dir: str | Path | None,
+        usage: dict[str, int],
+        **extra: Any,
+    ) -> Report:
         blobs = extract_blobs(path, blob_dir) if blob_dir else skipped_blobs(manifest)
         blobs["kept"] = kept["extracted"]
         # The graph's own blob store is created by the first blob it keeps.
@@ -3856,8 +4024,8 @@ class KG:
         memory_only: bool = False,
         batch_records: int | None = None,
         time_budget: float | None = None,
-        progress=None,
-    ) -> dict:
+        progress: Callable[[Report], None] | None = None,
+    ) -> Report:
         """Merge a package. With `memory_only`, take only the memory notes and the
         nodes their edges reach: the way to merge a fork's lessons without bringing
         back source versions this graph has already refreshed or pruned.
@@ -3889,9 +4057,7 @@ class KG:
                     batch=batch,
                     clock=clock,
                 )
-        manifest, nodes, edges, usage_rows = self.read_package(
-            path, max_bytes=max_bytes, with_usage=True
-        )
+        manifest, nodes, edges, usage_rows = self._read_package(path, max_bytes)
         selection = None
         if memory_only:
             memory = {
@@ -3940,13 +4106,13 @@ class KG:
         package: _PackageStream,
         replace: bool,
         on_conflict: str,
-        blob_dir,
+        blob_dir: str | Path | None,
         dry_run: bool,
         usage: bool,
         memory_only: bool,
         batch: int,
         clock: _Clock,
-    ) -> dict:
+    ) -> Report:
         """Import a large package in bounded memory, all or nothing, resumably.
 
         The scan checks member checksums, then validates every record against a
@@ -3991,7 +4157,9 @@ class KG:
             self._drop_job(job)
             raise
 
-    def _dry_run_streamed(self, package, merge, clock) -> dict:
+    def _dry_run_streamed(
+        self, package: _PackageStream, merge: dict[str, Any], clock: _Clock
+    ) -> Report:
         """Report what a streamed import would change, from one rolled-back probe.
 
         A dry run cannot be split across runs, so it ignores the time budget,
@@ -4024,14 +4192,22 @@ class KG:
         }
 
     @staticmethod
-    def _selection(index, scan) -> dict:
+    def _selection(index: _PackageIndex, scan: Report) -> dict[str, int]:
         return {
             "memory_nodes": index.count("SELECT COUNT(*) FROM nodes WHERE memory=1"),
             "evidence_nodes": index.count("SELECT COUNT(*) FROM reached"),
             "edges": scan["selected_edges"],
         }
 
-    def _run_job(self, package, job, merge, blob_dir, usage, clock) -> dict:
+    def _run_job(
+        self,
+        package: _PackageStream,
+        job: Job,
+        merge: dict[str, Any],
+        blob_dir: str | Path | None,
+        usage: bool,
+        clock: _Clock,
+    ) -> Report:
         """Carry a resumable import forward from wherever its job stands."""
         swapped = self._meta("import_job") == job["token"]
         work = self._scan_dir(job["token"])
@@ -4094,7 +4270,15 @@ class KG:
             memory_only=selection,
         )
 
-    def _probe_job(self, package, index, scan, job, merge, clock) -> dict:
+    def _probe_job(
+        self,
+        package: _PackageStream,
+        index: _PackageIndex,
+        scan: Report,
+        job: Job,
+        merge: dict[str, Any],
+        clock: _Clock,
+    ) -> Report:
         """The probe of a resumable import; rejects conflicts, saves its cursor."""
         try:
             report = self._merge_package(
@@ -4129,7 +4313,7 @@ class KG:
         return f"{self._staging_prefix()}{STAGING_INFIX}{token}"
 
     @staticmethod
-    def _package_fingerprint(package) -> dict:
+    def _package_fingerprint(package: _PackageStream) -> dict[str, Any]:
         """What must match for a stopped import to continue with this package.
 
         Size and modification time catch a rewritten file; the manifest digest
@@ -4144,14 +4328,14 @@ class KG:
             ).hexdigest(),
         }
 
-    def _read_job(self) -> dict | None:
+    def _read_job(self) -> Job | None:
         try:
             job = json.loads(self._resume_path().read_text())
         except (OSError, ValueError):
             return None
         return job if isinstance(job, dict) else None
 
-    def _write_job(self, job: dict) -> None:
+    def _write_job(self, job: Job) -> None:
         path = self._resume_path()
         temporary = path.with_name(path.name + ".tmp")
         with open(temporary, "w") as out:
@@ -4161,13 +4345,13 @@ class KG:
         os.replace(temporary, path)
         _fsync_dir(self.home)
 
-    def _drop_job(self, job: dict) -> None:
+    def _drop_job(self, job: Job) -> None:
         """Delete a job's scan, stage and state; a `.failed-` stage stays."""
         shutil.rmtree(self._scan_dir(job["token"]), ignore_errors=True)
         self._remove_graph_files(self._stage_name(job["token"]))
         self._resume_path().unlink(missing_ok=True)
 
-    def _resume_job(self, package, options: dict) -> dict:
+    def _resume_job(self, package: _PackageStream, options: dict[str, Any]) -> Job:
         """The pending job for this package and these options, or a new one.
 
         A pending job continues only while the graph is as it was when the job
@@ -4257,7 +4441,7 @@ class KG:
         """Estimated seconds to pass over this graph's SQLite file at `rate`."""
         return self.content_path.stat().st_size / rate
 
-    def _stage_open(self, job: dict, clock: _Clock) -> KG:
+    def _stage_open(self, job: Job, clock: _Clock) -> KG:
         """The job's stage: reopened if an earlier run made it, else copied."""
         name = self._stage_name(job["token"])
         if job["staged"]:
@@ -4306,7 +4490,7 @@ class KG:
             self._remove_graph_files(name)
             raise
 
-    def _stage_finish(self, staged: dict) -> None:
+    def _stage_finish(self, staged: Report) -> None:
         """Reject a conflicting stage, else index it and bring RDF up to date.
 
         Both rebuilds run in committed steps under the import's clock; the
@@ -4354,7 +4538,7 @@ class KG:
         self._flush_usage()
         if self.content.in_transaction:
             self.content.commit()
-        revision = staging._meta("revision")
+        revision = str(staging._meta_int("revision"))
         current = (
             staging._state_stamp() == int(revision)
             and staging._meta("rdf_revision") == revision
@@ -4391,10 +4575,16 @@ class KG:
             finally:
                 content.close()
         finally:
-            clock = self._clock
-            self.__init__(self.name, clock=clock)
+            self._open()
 
-    def _package_batches(self, package, index, memory_only: bool, batch: int, skip):
+    def _package_batches(
+        self,
+        package: _PackageStream,
+        index: _PackageIndex,
+        memory_only: bool,
+        batch: int,
+        skip: dict[str, int],
+    ) -> Iterator[tuple[str, list[Record], int]]:
         """(kind, records, position) in package order and bounded batches,
         re-checked as they are read, with `memory_only` applied. `position` is
         how many records of that kind the batch reaches; `skip` holds where an
@@ -4423,18 +4613,18 @@ class KG:
 
     def _merge_package(
         self,
-        package,
-        index,
-        scan,
-        replace,
-        on_conflict,
-        memory_only,
-        batch,
-        probe=False,
-        stop_early=False,
-        clock=None,
-        resume=None,
-    ):
+        package: _PackageStream,
+        index: _PackageIndex,
+        scan: Report,
+        replace: bool,
+        on_conflict: str,
+        memory_only: bool,
+        batch: int,
+        probe: bool = False,
+        stop_early: bool = False,
+        clock: _Clock | None = None,
+        resume: dict[str, Any] | None = None,
+    ) -> Report:
         """Merge the package into this graph, one bounded batch at a time.
 
         As a probe, everything runs in one transaction that is rolled back at
@@ -4458,7 +4648,7 @@ class KG:
         cursor = saved or resume or {}
         conflicts = _Conflicts(CONFLICTS_KEPT)
         conflicts.restore(cursor.get("conflicts"))
-        base = cursor.get("base", int(self._meta("revision")))
+        base = cursor.get("base", self._meta_int("revision"))
         created = cursor.get("created", 0)
         updated = cursor.get("updated", 0)
         written = cursor.get("written", 0)
@@ -4482,7 +4672,7 @@ class KG:
         cleared = cursor.get("cleared", 0)
         finished = cursor.get("finished", False)
 
-        def state():
+        def state() -> dict[str, Any]:
             return {
                 "base": base,
                 "bulk": bulk,
@@ -4521,7 +4711,7 @@ class KG:
                         cleared = changed
                     if not probe:
                         self._set_meta("import_cursor", json.dumps(state()))
-            batched = ()
+            batched: Iterable[tuple[str, list[Record], int]] = ()
             if not finished:
                 batched = self._package_batches(
                     package, index, memory_only, batch, position
@@ -4530,10 +4720,14 @@ class KG:
                 with clock.unit():
                     if kind == "node":
                         _seal_chunks(records)
-                    delta = [] if live else None
+                    delta: Changed = []
                     with step:
                         made, renewed, chunks = self._merge_records(
-                            kind, records, on_conflict, conflicts, delta
+                            kind,
+                            records,
+                            on_conflict,
+                            conflicts,
+                            delta if live else None,
                         )
                         created += made
                         updated += renewed
@@ -4551,7 +4745,7 @@ class KG:
                         if (changed - cleared) * RDF_DELTA_RATIO > total:
                             live = False  # cheaper to rebuild once at the end
                         else:
-                            self._apply_quads((), delta)
+                            self._apply_quads([], delta)
                 clock.advance(position["node"] + position["edge"])
                 if stop_early and changed > cleared and not conflicts.total:
                     break
@@ -4603,9 +4797,17 @@ class KG:
         }
 
     def _quick_check(self) -> str:
-        return self.content.execute("PRAGMA quick_check").fetchone()[0]
+        return str(self.content.execute("PRAGMA quick_check").fetchone()[0])
 
-    def _stage_and_swap(self, package, index, scan, job, clock, **merge) -> dict:
+    def _stage_and_swap(
+        self,
+        package: _PackageStream,
+        index: _PackageIndex,
+        scan: Report,
+        job: Job,
+        clock: _Clock,
+        **merge: Any,
+    ) -> Report:
         """Merge into the job's stage, check it, swap it in; returns the merge report.
 
         Every step but the last commits its progress in the stage, so a run that
@@ -4695,7 +4897,7 @@ class KG:
             ) from cause
         return report
 
-    def _import_usage(self, package, replace: bool, batch: int) -> int:
+    def _import_usage(self, package: _PackageStream, replace: bool, batch: int) -> int:
         """Merge the package's usage counters into this graph in bounded batches."""
         incoming = _usage_entry(package.manifest)
         rows = package.batches(USAGE_MEMBER, batch) if package.has_usage else ()
@@ -4711,7 +4913,7 @@ class KG:
         return merged
 
     # -------------------------------------------------------------------- read
-    def q(self, sparql: str):
+    def q(self, sparql: str) -> bool | list[Any]:
         self._ensure_rdf()
         result = self.store.query(self.prefixes + sparql)
         if isinstance(result, ox.QueryBoolean):
@@ -4722,17 +4924,30 @@ class KG:
             rows.append(values[0] if len(values) == 1 else values)
         return rows
 
-    def props(self, label: str, identifier: str) -> dict:
+    def select(self, sparql: str) -> list[Any]:
+        """Rows of a SELECT (or CONSTRUCT) query; an ASK query is an error here."""
+        rows = self.q(sparql)
+        if not isinstance(rows, list):
+            raise GraphValidationError("expected a SELECT query, got an ASK query")
+        return rows
+
+    def props(self, label: str, identifier: str) -> Props:
         record = self._record("node", [label, identifier])
         return {"id": identifier, **record.get("props", {})} if record else {}
 
-    def edge_props(self, rel, src_label, src, dst_label, dst) -> dict:
+    def edge_props(
+        self, rel: str, src_label: str, src: str, dst_label: str, dst: str
+    ) -> Props:
         record = self._record("edge", [rel, src_label, src, dst_label, dst])
         return record.get("props", {}) if record else {}
 
     def neighbors(
-        self, label: str, identifier: str, rels=(), inbound: bool = False
-    ) -> list[dict]:
+        self,
+        label: str,
+        identifier: str,
+        rels: Collection[str] = (),
+        inbound: bool = False,
+    ) -> list[dict[str, Any]]:
         self._ensure_rdf()
         target = self.node_iri(label, identifier)
         pattern = (None, None, target) if inbound else (target, None, None)
@@ -4763,7 +4978,13 @@ class KG:
             result, key=lambda row: (row["rel"], row["label"] or "", row["id"])
         )
 
-    def reach(self, label, identifier, rels, node_label=None) -> list[str]:
+    def reach(
+        self,
+        label: str,
+        identifier: str,
+        rels: Sequence[str],
+        node_label: str | None = None,
+    ) -> list[str]:
         if not rels:
             raise ValueError("reach requires at least one relation")
         for rel in rels:
@@ -4772,15 +4993,24 @@ class KG:
         label_pattern = (
             f"?target a kg:{_check_name('label', node_label)} ." if node_label else ""
         )
-        return self.q(
+        rows = self.select(
             f"""SELECT DISTINCT ?id WHERE {{
             {self.iri(label, identifier)} ({relation_path})+ ?target .
             {label_pattern}
             ?target kg:id ?id .
             }} ORDER BY ?id"""
         )
+        return [str(row) for row in rows]
 
-    def path(self, start_label, start_id, end_label, end_id, rels, max_hops: int = 12):
+    def path(
+        self,
+        start_label: str,
+        start_id: str,
+        end_label: str,
+        end_id: str,
+        rels: Sequence[str],
+        max_hops: int = 12,
+    ) -> list[str]:
         if not rels:
             raise ValueError("path requires at least one relation")
         if max_hops < 0:
@@ -4810,7 +5040,9 @@ class KG:
     def _fts_phrase(term: str) -> str:
         return '"' + term.replace('"', '""') + '"'
 
-    def document_frequency(self, term: str, table: str = "text", source=None) -> int:
+    def document_frequency(
+        self, term: str, table: str = "text", source: str | None = None
+    ) -> int:
         index = "chunks_fts" if table == "text" else "locations_fts"
         phrase = self._fts_phrase(term) + ("*" if table == "location" else "")
         predicate, params = (
@@ -4818,12 +5050,21 @@ class KG:
             if source is not None
             else ("", [phrase])
         )
-        return self.content.execute(
-            f"SELECT COUNT(*) FROM {index} JOIN chunks c ON c.rowid={index}.rowid WHERE {index} MATCH ?{predicate}",
-            params,
-        ).fetchone()[0]
+        return int(
+            self.content.execute(
+                f"SELECT COUNT(*) FROM {index} JOIN chunks c ON c.rowid={index}.rowid "
+                f"WHERE {index} MATCH ?{predicate}",
+                params,
+            ).fetchone()[0]
+        )
 
-    def _hits(self, term: str, table: str, source=None, candidate_limit=20000):
+    def _hits(
+        self,
+        term: str,
+        table: str,
+        source: str | None = None,
+        candidate_limit: int = 20000,
+    ) -> list[sqlite3.Row]:
         index = "chunks_fts" if table == "text" else "locations_fts"
         phrase = self._fts_phrase(term) + ("*" if table == "location" else "")
         predicate, params = (
@@ -4837,7 +5078,7 @@ class KG:
             [*params, candidate_limit],
         ).fetchall()
 
-    def _evidence(self, row, terms):
+    def _evidence(self, row: sqlite3.Row, terms: Sequence[str]) -> dict[str, Any]:
         text = row["text"]
         offsets = [text.casefold().find(term.casefold()) for term in terms]
         first = min((position for position in offsets if position >= 0), default=0)
@@ -4859,7 +5100,7 @@ class KG:
 
     def search(
         self,
-        terms,
+        terms: Iterable[str] | None,
         limit: int = 10,
         scope: str = "file",
         require_all: bool = False,
@@ -4867,7 +5108,7 @@ class KG:
         source: str | None = None,
         candidate_limit: int = 20000,
         nodes: int = 5,
-    ) -> dict:
+    ) -> Report:
         """Rank lexical evidence; an unmatched term is not proof of factual absence.
 
         Up to `nodes` matching knowledge nodes (lessons, findings, domain nodes)
@@ -4884,7 +5125,12 @@ class KG:
             )
         terms = [t for t in dict.fromkeys((t or "").strip() for t in terms or []) if t]
 
-        def answer(unmatched, results, capped, node_hits):
+        def answer(
+            unmatched: list[str],
+            results: list[Report],
+            capped: list[str],
+            node_hits: list[Report],
+        ) -> Report:
             # One shape for every outcome, so callers never probe for keys.
             return {
                 "terms": terms,
@@ -4942,9 +5188,9 @@ class KG:
             if text_df[term] > len(text_hits[term])
             or location_df[term] > len(location_hits[term])
         ]
-        buckets: dict[str, dict] = {}
+        buckets: dict[str, dict[str, Any]] = {}
 
-        def bucket_for(row):
+        def bucket_for(row: sqlite3.Row) -> dict[str, Any]:
             key = row["node_iri"] if scope == "chunk" else row["document_id"]
             return buckets.setdefault(
                 key,
@@ -5022,13 +5268,13 @@ class KG:
 
     def find(
         self,
-        query,
-        labels=None,
+        query: str | Iterable[str] | None,
+        labels: Sequence[str] | None = None,
         limit: int = 10,
         require_all: bool = False,
         source: str | None = None,
         width: int = 300,
-    ) -> list[dict]:
+    ) -> list[Report]:
         """Rank non-Chunk nodes by their label, ID and string properties.
 
         `query` is a question (tokenized) or a list of exact phrases. Labels the
@@ -5093,8 +5339,12 @@ class KG:
         return hits[:limit]
 
     def brief(
-        self, labels=None, per_label: int = 10, width: int = 200, used: int = 5
-    ) -> dict:
+        self,
+        labels: Iterable[str] | None = None,
+        per_label: int = 10,
+        width: int = 200,
+        used: int = 5,
+    ) -> Report:
         """Session-start digest of memory notes; other labels are counted.
 
         Pinned notes come first and always, whatever their age. Then each label
@@ -5161,7 +5411,7 @@ class KG:
             },
         }
 
-    def _use_counts(self, nodes) -> dict[str, tuple[int, int]]:
+    def _use_counts(self, nodes: Iterable[NodeRef]) -> dict[str, tuple[int, int]]:
         """(hits, reads) by ID for (label, id) pairs of one label; unused omitted."""
         keys = {usage_key(label, identifier): identifier for label, identifier in nodes}
         found = {}
@@ -5175,7 +5425,7 @@ class KG:
                 found[keys[h]] = (hits, reads)
         return found
 
-    def pin(self, nodes, pinned: bool = True) -> dict:
+    def pin(self, nodes: Iterable[NodeRef], pinned: bool = True) -> Report:
         """Pin (or unpin) existing nodes so `brief` always lists them.
 
         Unpinning stores `pinned: false` as an explicit correction; pinning
@@ -5217,11 +5467,11 @@ class KG:
         ]
 
     # ------------------------------------------------------------------ remove
-    def orphans(self, labels) -> list[tuple[str, str]]:
+    def orphans(self, labels: Iterable[str]) -> list[NodeRef]:
         """Nodes of the given labels with no incident edge at all."""
         for label in labels:
             _check_name("label", label)
-        linked = set()
+        linked: set[NodeRef] = set()
         for row in self.content.execute("SELECT value FROM records WHERE kind='edge'"):
             linked.update(_ends(json.loads(row[0])))
         found = []
@@ -5231,7 +5481,12 @@ class KG:
                     found.append((label, row[0]))
         return found
 
-    def delete(self, nodes=(), edges=(), dry_run: bool = False) -> dict:
+    def delete(
+        self,
+        nodes: Iterable[NodeRef] = (),
+        edges: Iterable[Record] = (),
+        dry_run: bool = False,
+    ) -> Report:
         """Explicitly remove nodes (with every incident edge) and edges.
 
         `nodes` holds (label, id) pairs, `edges` neutral edge identities. Unknown
@@ -5263,28 +5518,35 @@ class KG:
         }
         if dry_run or not removed:
             return report
-        base = self._meta("revision")
+        base = self._meta_int("revision")
         with self.content:
             for kind, record in removed:
                 self._unput(kind, record)
-            self._set_meta("revision", int(base) + 1)
+            self._set_meta("revision", base + 1)
         self._apply_rdf_delta(base, removed, [])
         self._compact_after(len(removed))
         return report
 
     def search_keywords(
-        self, keywords, limit=10, scope="file", require_all=True, source=None
-    ):
-        return self.search(
+        self,
+        keywords: Iterable[str],
+        limit: int = 10,
+        scope: str = "file",
+        require_all: bool = True,
+        source: str | None = None,
+    ) -> list[Report]:
+        results: list[Report] = self.search(
             keywords, limit=limit, scope=scope, require_all=require_all, source=source
         )["results"]
+        return results
 
     def search_question(
         self, question: str, limit: int = 10, source: str | None = None
-    ):
-        return self.search(
+    ) -> list[Report]:
+        results: list[Report] = self.search(
             tokenize(question), limit=limit, scope="file", source=source
         )["results"]
+        return results
 
     # ------------------------------------------------------------------- stats
     def sources(self) -> list[str]:
@@ -5307,13 +5569,13 @@ class KG:
         )
         return sorted(name for name in names if name)
 
-    def stats(self) -> dict:
+    def stats(self) -> Report:
         self._ensure_rdf()
-        labels = Counter()
+        labels: Counter[str] = Counter()
         for _, _, obj, _ in self.store.quads_for_pattern(None, RDF_TYPE, None):
             if obj.value.startswith(self.ns):
                 labels[obj.value.removeprefix(self.ns)] += 1
-        rels = Counter()
+        rels: Counter[str] = Counter()
         for _, predicate, obj, _ in self.store.quads_for_pattern(None, None, None):
             rel = predicate.value.removeprefix(self.ns)
             if (

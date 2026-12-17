@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -22,7 +23,7 @@ def chunk(cid, text, source="notes"):
     }
 
 
-LESSON = {
+LESSON: dict[str, Any] = {
     "label": "Lesson",
     "id": "lesson:pin-digests",
     "props": {

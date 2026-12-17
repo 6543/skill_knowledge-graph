@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
 from store import (
@@ -15,6 +17,9 @@ from store import (
     MAX_PACKAGE_BYTES,
     MIN_SCORE,
     GraphValidationError,
+    Json,
+    NodeRef,
+    Record,
     diff_records,
     note_records,
     parse_ref,
@@ -28,7 +33,7 @@ from store import (
 LIST_PREVIEW = 20
 
 
-def compact(value):
+def compact(value: Json) -> Json:
     """Shorten long lists and drop per-blob maps so output fits in context."""
     if isinstance(value, dict):
         return {key: compact(item) for key, item in value.items()}
@@ -41,7 +46,7 @@ def compact(value):
     return value
 
 
-def manifest_summary(manifest: dict) -> dict:
+def manifest_summary(manifest: dict[str, Any]) -> dict[str, Any]:
     return {
         key: manifest.get(key)
         for key in ("graph", "version", "exported_at", "counts")
@@ -52,12 +57,12 @@ def manifest_summary(manifest: dict) -> dict:
     }
 
 
-def output(value):
+def output(value: Json) -> None:
     json.dump(value, sys.stdout, indent=2, ensure_ascii=False, default=str)
     sys.stdout.write("\n")
 
 
-def comma_list(value: str | None):
+def comma_list(value: str | None) -> tuple[str, ...]:
     return tuple(part for part in (value or "").split(",") if part)
 
 
@@ -67,11 +72,11 @@ MAX_BYTES_HELP = (
 )
 
 
-def build_parser():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kg.py")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    def command(name, **kw):
+    def command(name: str, **kw: Any) -> argparse.ArgumentParser:
         item = commands.add_parser(name, **kw)
         item.add_argument("graph")
         return item
@@ -393,37 +398,39 @@ def build_parser():
 STANDALONE = {"validate", "inspect", "diff"}
 
 
-def standalone(args):
+def standalone(args: argparse.Namespace) -> None:
     """Commands that read files (and at most one graph) instead of one graph."""
+    output(standalone_result(args))
+
+
+def standalone_result(args: argparse.Namespace) -> Json:
+    """The result `standalone` prints."""
     if args.command == "validate":
-        return output(
-            validate_graph(
-                list(read_records(args.nodes)), list(read_records(args.edges))
-            )
+        return validate_graph(
+            list(read_records(args.nodes)), list(read_records(args.edges))
         )
     if args.command == "inspect":
         manifest, counts = KG.check_package(args.file, max_bytes=args.max_bytes)
-        return output(
-            {
-                **manifest,
-                "read_nodes": counts["nodes"],
-                "read_edges": counts["edges"],
-                "read_blobs": len(manifest.get("blobs") or {}),
-            }
-        )
+        return {
+            **manifest,
+            "read_nodes": counts["nodes"],
+            "read_edges": counts["edges"],
+            "read_blobs": len(manifest.get("blobs") or {}),
+        }
     if args.command == "diff":
         if len(args.file) + bool(args.graph) != 2:
             raise GraphValidationError(
                 "diff needs two sides: --file A --file B, or --graph G --file B"
             )
-        sides = []
+        sides: list[tuple[list[Record], list[Record]]] = []
         if args.graph:
             with KG(args.graph) as graph:
                 sides.append(graph.export_records())
         for path in args.file:
             _manifest, nodes, edges = KG.read_package(path)
             sides.append((nodes, edges))
-        return output(diff_records(*sides[0], *sides[1], top=args.top))
+        return diff_records(*sides[0], *sides[1], top=args.top)
+    raise GraphValidationError(f"unknown command {args.command!r}")
 
 
 def read_refs(path: Path) -> list[tuple[str, str]]:
@@ -445,36 +452,36 @@ def read_refs(path: Path) -> list[tuple[str, str]]:
 INCOMPLETE_EXIT = 3
 
 
-def progress_line(event: dict) -> None:
+def progress_line(event: dict[str, Any]) -> None:
     """One JSON progress line on stderr; stdout keeps the single JSON result."""
     print(json.dumps(event, separators=(",", ":")), file=sys.stderr, flush=True)
 
 
-def main():
+def main() -> None:
     args = build_parser().parse_args()
     if args.command in STANDALONE:
-        return standalone(args)
-
+        standalone(args)
+        return
     creating = args.command in {"load", "import", "note"}
-    graph = KG(args.graph, create=creating)
-    try:
-        return run(args, graph)
-    finally:
-        graph.close()
+    with KG(args.graph, create=creating) as graph:
+        run(args, graph)
 
 
-def run(args, graph):
+def run(args: argparse.Namespace, graph: KG) -> None:
+    output(execute(args, graph))
+
+
+def execute(args: argparse.Namespace, graph: KG) -> Json:
+    """The result of one graph command; `run` prints it."""
 
     if args.command == "load":
-        return output(
-            graph.load(
-                read_records(args.nodes),
-                read_records(args.edges) if args.edges else (),
-                replace=args.replace,
-                source=args.source,
-                on_conflict=args.on_conflict,
-                dry_run=args.dry_run,
-            )
+        return graph.load(
+            read_records(args.nodes),
+            read_records(args.edges) if args.edges else (),
+            replace=args.replace,
+            source=args.source,
+            on_conflict=args.on_conflict,
+            dry_run=args.dry_run,
         )
     if args.command == "import":
         result = graph.import_package(
@@ -496,7 +503,7 @@ def run(args, graph):
             result = compact(
                 {**result, "manifest": manifest_summary(result["manifest"])}
             )
-        return output(result)
+        return result
     if args.command == "export":
         result = graph.export_package(
             args.out,
@@ -507,34 +514,30 @@ def run(args, graph):
             include_large=args.include_large,
             usage=args.usage,
         )
-        return output(result if args.verbose else compact(result))
+        return result if args.verbose else compact(result)
     if args.command == "brief":
         # Not counted as use: brief ranks notes by use, and counting its own
         # listing would keep whatever it shows on top forever.
-        return output(graph.brief(args.label, per_label=args.per_label, used=args.used))
+        return graph.brief(args.label, per_label=args.per_label, used=args.used)
     if args.command in {"pin", "unpin"}:
-        return output(
-            graph.pin(map(parse_ref, args.node), pinned=args.command == "pin")
-        )
+        return graph.pin(map(parse_ref, args.node), pinned=args.command == "pin")
     if args.command == "find":
-        result = graph.find(
+        hits = graph.find(
             args.text if args.text else args.keyword,
             labels=args.label,
             limit=args.limit,
             require_all=args.all,
             source=args.source,
         )
-        graph.record_use(hits=[(hit["label"], hit["id"]) for hit in result])
-        return output(result)
+        graph.record_use(hits=[(hit["label"], hit["id"]) for hit in hits])
+        return hits
     if args.command == "compact":
-        return output(
-            graph.compact(
-                target_bytes=args.target_bytes,
-                target_percent=args.target_percent,
-                apply=args.apply,
-                checkpoint=False if args.no_checkpoint else args.checkpoint or True,
-                lossless_only=args.lossless_only,
-            )
+        return graph.compact(
+            target_bytes=args.target_bytes,
+            target_percent=args.target_percent,
+            apply=args.apply,
+            checkpoint=False if args.no_checkpoint else args.checkpoint or True,
+            lossless_only=args.lossless_only,
         )
     if args.command == "usage":
         report = graph.usage_report(top=args.top)
@@ -543,44 +546,40 @@ def run(args, graph):
                 "path": str(args.dump),
                 "rows": write_records(args.dump, graph.usage_rows(), jsonl=True),
             }
-        return output(report)
+        return report
     if args.command == "note":
-        return output(note(args, graph))
+        return note(args, graph)
     if args.command == "delete":
         refs = (
             read_refs(args.from_file)
             if args.from_file
             else [parse_ref(ref) for ref in args.node]
         )
-        return output(compact(graph.delete(nodes=refs, dry_run=not args.apply)))
+        return compact(graph.delete(nodes=refs, dry_run=not args.apply))
     if args.command == "refresh":
-        return output(
-            compact(
-                graph.refresh_source(
-                    args.source,
-                    read_records(args.nodes),
-                    read_records(args.edges) if args.edges else (),
-                    apply=args.apply,
-                    superseded_by=args.superseded_by,
-                    bookkeeping_rels=args.bookkeeping_rel,
-                    on_conflict=args.on_conflict,
-                )
+        return compact(
+            graph.refresh_source(
+                args.source,
+                read_records(args.nodes),
+                read_records(args.edges) if args.edges else (),
+                apply=args.apply,
+                superseded_by=args.superseded_by,
+                bookkeeping_rels=args.bookkeeping_rel,
+                on_conflict=args.on_conflict,
             )
         )
     if args.command == "prune":
-        return output(prune(graph, args.orphan_label, apply=args.apply))
+        return prune(graph, args.orphan_label, apply=args.apply)
     if args.command == "dump":
         nodes, edges = graph.export_records()
-        return output(
-            {
-                "nodes": write_records(args.nodes, nodes),
-                "edges": write_records(args.edges, edges),
-            }
-        )
+        return {
+            "nodes": write_records(args.nodes, nodes),
+            "edges": write_records(args.edges, edges),
+        }
     if args.command == "drop-source":
-        return output(graph.drop_source(args.source))
+        return graph.drop_source(args.source)
     if args.command == "stats":
-        return output(graph.stats())
+        return graph.stats()
     if args.command == "show":
         if not graph.exists(args.label, args.id):
             raise missing_node(
@@ -590,38 +589,32 @@ def run(args, graph):
         props = graph.props(args.label, args.id)
         props.pop("id", None)
         graph.record_use(reads=[(args.label, args.id)])
-        return output(
-            {
-                "label": args.label,
-                "id": args.id,
-                "props": props,
-                "out": graph.neighbors(args.label, args.id),
-                "in": graph.neighbors(args.label, args.id, inbound=True),
-            }
-        )
+        return {
+            "label": args.label,
+            "id": args.id,
+            "props": props,
+            "out": graph.neighbors(args.label, args.id),
+            "in": graph.neighbors(args.label, args.id, inbound=True),
+        }
     if args.command == "neighbors":
-        result = graph.neighbors(
+        found = graph.neighbors(
             args.label, args.id, comma_list(args.rels), inbound=args.inbound
         )
-        graph.record_use(hits=[(n["label"], n["id"]) for n in result if n["label"]])
-        return output(result)
+        graph.record_use(hits=[(n["label"], n["id"]) for n in found if n["label"]])
+        return found
     if args.command == "reach":
-        result = graph.reach(
-            args.label, args.id, comma_list(args.rels), args.node_label
-        )
+        ids = graph.reach(args.label, args.id, comma_list(args.rels), args.node_label)
         if args.node_label:
-            graph.record_use(hits=[(args.node_label, ident) for ident in result])
-        return output(result)
+            graph.record_use(hits=[(args.node_label, ident) for ident in ids])
+        return ids
     if args.command == "path":
-        return output(
-            graph.path(
-                args.from_label,
-                args.from_id,
-                args.to_label,
-                args.to_id,
-                comma_list(args.rels),
-                args.max_hops,
-            )
+        return graph.path(
+            args.from_label,
+            args.from_id,
+            args.to_label,
+            args.to_id,
+            comma_list(args.rels),
+            args.max_hops,
         )
     if args.command == "search":
         result = graph.search(
@@ -642,13 +635,16 @@ def run(args, graph):
             ]
             + [(node["label"], node["id"]) for node in result["nodes"]]
         )
-        return output(compact_search(result) if args.compact else result)
+        return compact_search(result) if args.compact else result
     if args.command == "query":
         sparql = args.sparql if args.sparql is not None else args.file.read_text()
-        return output(graph.q(sparql))
+        return graph.q(sparql)
+    raise GraphValidationError(f"unknown command {args.command!r}")
 
 
-def missing_node(graph, label: str, identifier: str, message: str):
+def missing_node(
+    graph: KG, label: str, identifier: str, message: str
+) -> GraphValidationError:
     """The error for a node that does not exist, with close IDs if any."""
     hints = graph.suggest(label, identifier)
     return GraphValidationError(
@@ -656,7 +652,7 @@ def missing_node(graph, label: str, identifier: str, message: str):
     )
 
 
-def note(args, graph) -> dict:
+def note(args: argparse.Namespace, graph: KG) -> dict[str, Any]:
     """Record one memory note; a repeat keeps its first date and session."""
     props = {}
     for item in args.prop:
@@ -714,7 +710,7 @@ def note(args, graph) -> dict:
     }
 
 
-def compact_search(result: dict, width: int = 400) -> dict:
+def compact_search(result: dict[str, Any], width: int = 400) -> dict[str, Any]:
     keep = ("id", "document_id", "path", "heading", "start_line", "end_line")
     for item in result.get("results", []):
         item["evidence"] = [
@@ -728,7 +724,9 @@ def compact_search(result: dict, width: int = 400) -> dict:
 MENTION_RELS = {"LINKS_TO": "WebResource", "MENTIONS_ENV": "EnvironmentVariable"}
 
 
-def prune(graph, orphan_labels=None, apply: bool = False) -> dict:
+def prune(
+    graph: KG, orphan_labels: Sequence[str] | None = None, apply: bool = False
+) -> dict[str, Any]:
     """Remove mention edges the current ingester would not create, then orphans.
 
     Merging an older package brings back mention edges from a buggier ingester
@@ -738,8 +736,8 @@ def prune(graph, orphan_labels=None, apply: bool = False) -> dict:
     """
     from ingest import ENVIRONMENT_VARIABLE, url_mentions
 
-    expected = {}
-    stale = []
+    expected: dict[str, dict[str, set[str]] | None] = {}
+    stale: list[Record] = []
     for edge in graph.export_records()[1]:
         target = MENTION_RELS.get(edge["rel"])
         if (
@@ -768,7 +766,7 @@ def prune(graph, orphan_labels=None, apply: bool = False) -> dict:
     labels = orphan_labels or sorted(set(MENTION_RELS.values()))
     stale_keys = {graph._key("edge", edge) for edge in stale}
     # A node becomes an orphan once its only edges are the stale ones.
-    remaining = set()
+    remaining: set[NodeRef] = set()
     for edge in graph.export_records()[1]:
         if graph._key("edge", edge) in stale_keys:
             continue
@@ -777,7 +775,7 @@ def prune(graph, orphan_labels=None, apply: bool = False) -> dict:
     orphans = [
         (label, identifier)
         for label in labels
-        for identifier in graph.q(
+        for identifier in graph.select(
             f"SELECT ?id WHERE {{ ?n a kg:{label} ; kg:id ?id }} ORDER BY ?id"
         )
         if (label, identifier) not in remaining
