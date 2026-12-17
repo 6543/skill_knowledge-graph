@@ -753,6 +753,23 @@ def _props_digest(props: dict) -> bytes:
     return hashlib.blake2b(_CANONICAL(props).encode(), digest_size=16).digest()
 
 
+def _ends(edge: dict) -> tuple[tuple[str, str], tuple[str, str]]:
+    """An edge's (source, destination) node references."""
+    return (edge["src_label"], edge["src"]), (edge["dst_label"], edge["dst"])
+
+
+def _mention_orphans(doomed: set, incident: dict) -> set:
+    """Mention nodes left with no edge to anything outside `doomed`."""
+    return {
+        end
+        for member in doomed
+        for edge in incident.get(member, [])
+        for end in _ends(edge)
+        if end[0] in MENTION_LABELS
+        and all(any(e in doomed for e in _ends(x)) for x in incident.get(end, []))
+    }
+
+
 def _node_key(label: str, identifier: str) -> str:
     """A scratch-index node key; labels never contain NUL, so it is unambiguous."""
     return f"{label}\0{identifier}"
@@ -2220,10 +2237,7 @@ class KG:
         chunks_of: dict[tuple, list] = {}
         contained = set()
         for edge in stored_edges:
-            src, dst = (
-                (edge["src_label"], edge["src"]),
-                (edge["dst_label"], edge["dst"]),
-            )
+            src, dst = _ends(edge)
             incident.setdefault(src, []).append(edge)
             incident.setdefault(dst, []).append(edge)
             if edge["rel"] == "HAS_CHUNK":
@@ -2252,9 +2266,8 @@ class KG:
         fresh_chunks: dict[tuple, set] = {}
         for edge in edges:
             if edge["rel"] == "HAS_CHUNK":
-                fresh_chunks.setdefault((edge["src_label"], edge["src"]), set()).add(
-                    (edge["dst_label"], edge["dst"])
-                )
+                src, dst = _ends(edge)
+                fresh_chunks.setdefault(src, set()).add(dst)
         stale_chunks = sorted(
             chunk
             for doc in fresh & current
@@ -2270,21 +2283,7 @@ class KG:
                 marked.extend(group)
             else:
                 doomed.update(group)
-        orphans = {
-            end
-            for member in doomed
-            for edge in incident.get(member, [])
-            for end in (
-                (edge["src_label"], edge["src"]),
-                (edge["dst_label"], edge["dst"]),
-            )
-            if end[0] in MENTION_LABELS
-            and all(
-                (e["src_label"], e["src"]) in doomed
-                or (e["dst_label"], e["dst"]) in doomed
-                for e in incident.get(end, [])
-            )
-        }
+        orphans = _mention_orphans(doomed, incident)
         doomed |= orphans
         evidence_before = sum(e["rel"] not in ignore for e in stored_edges)
         marks = {"outdated": True, "outdated_since": today}
@@ -2299,11 +2298,7 @@ class KG:
                     self._unput("node", record)
                     removed.append(("node", record))
             for edge in stored_edges:
-                ends = {
-                    (edge["src_label"], edge["src"]),
-                    (edge["dst_label"], edge["dst"]),
-                }
-                if ends & doomed:
+                if set(_ends(edge)) & doomed:
                     self._unput("edge", edge)
                     removed.append(("edge", edge))
             rewrites = [(member, True) for member in marked] + [
@@ -2406,10 +2401,7 @@ class KG:
         chunks_of: dict[tuple, list] = {}
         incident: dict[tuple, list] = {}
         for edge in edges:
-            src, dst = (
-                (edge["src_label"], edge["src"]),
-                (edge["dst_label"], edge["dst"]),
-            )
+            src, dst = _ends(edge)
             incident.setdefault(src, []).append(edge)
             incident.setdefault(dst, []).append(edge)
             if edge["rel"] == "HAS_CHUNK" and src[0] == "Document":
@@ -2645,21 +2637,7 @@ class KG:
                 self._evict_text(chosen1, today)
             if chosen2:
                 doomed = {member for item in chosen2 for member in item["group"]}
-                orphans = {
-                    end
-                    for member in doomed
-                    for edge in plan["incident"].get(member, [])
-                    for end in (
-                        (edge["src_label"], edge["src"]),
-                        (edge["dst_label"], edge["dst"]),
-                    )
-                    if end[0] in MENTION_LABELS
-                    and all(
-                        (e["src_label"], e["src"]) in doomed
-                        or (e["dst_label"], e["dst"]) in doomed
-                        for e in plan["incident"].get(end, [])
-                    )
-                }
+                orphans = _mention_orphans(doomed, plan["incident"])
                 self.delete(nodes=sorted(doomed | orphans))
             self.content.execute("VACUUM")
         after = self.store_bytes() if apply else before - (goal - remaining)
@@ -3175,11 +3153,7 @@ class KG:
                 self._unput("node", node)
         edges_removed = facts_removed = 0
         for edge in list(self._records_raw("edge")):
-            if (
-                (edge["src_label"], edge["src"]) in removed
-                or (edge["dst_label"], edge["dst"]) in removed
-                or self._owners(edge) == {source}
-            ):
+            if set(_ends(edge)) & removed or self._owners(edge) == {source}:
                 self._unput("edge", edge)
                 removed_records.append(("edge", edge))
                 edges_removed += 1
@@ -3928,17 +3902,8 @@ class KG:
             memory = {
                 (n["label"], n["id"]) for n in nodes if n["label"] in MEMORY_LABELS
             }
-            edges = [
-                e
-                for e in edges
-                if (e["src_label"], e["src"]) in memory
-                or (e["dst_label"], e["dst"]) in memory
-            ]
-            reached = {
-                end
-                for e in edges
-                for end in ((e["src_label"], e["src"]), (e["dst_label"], e["dst"]))
-            } - memory
+            edges = [e for e in edges if set(_ends(e)) & memory]
+            reached = {end for e in edges for end in _ends(e)} - memory
             nodes = [n for n in nodes if (n["label"], n["id"]) in memory | reached]
             selection = {
                 "memory_nodes": len(memory),
@@ -5263,9 +5228,7 @@ class KG:
             _check_name("label", label)
         linked = set()
         for row in self.content.execute("SELECT value FROM records WHERE kind='edge'"):
-            edge = json.loads(row[0])
-            linked.add((edge["src_label"], edge["src"]))
-            linked.add((edge["dst_label"], edge["dst"]))
+            linked.update(_ends(json.loads(row[0])))
         found = []
         for label in labels:
             for row in self._label_rows(label, "json_extract(value, '$.id')"):
@@ -5295,11 +5258,7 @@ class KG:
             "SELECT key, value FROM records WHERE kind='edge'"
         ).fetchall():
             edge = json.loads(row[1])
-            if (
-                row[0] in edge_keys
-                or (edge["src_label"], edge["src"]) in targets
-                or (edge["dst_label"], edge["dst"]) in targets
-            ):
+            if row[0] in edge_keys or set(_ends(edge)) & targets:
                 removed.append(("edge", edge))
         report = {
             "dry_run": dry_run,
