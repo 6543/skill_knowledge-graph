@@ -280,8 +280,9 @@ def test_an_incremental_update_leaves_the_index_identical_to_a_rebuild(kg):
     )
     incremental = data()
 
-    kg.store.clear()
-    kg.store.bulk_extend(kg._quads())
+    with kg.content:
+        kg._set_meta("rdf_revision", "0")  # force the full rebuild path
+    kg._ensure_rdf()
     assert data() == incremental
 
 

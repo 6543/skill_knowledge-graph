@@ -2965,12 +2965,6 @@ class KG:
             for prop, value in record["props"].items():
                 yield ox.Quad(fact, self._term("_edge_prop_" + prop), literal(value))
 
-    def _quads(self):
-        # Chunk text never becomes a quad, so the rebuild skips fetching it.
-        for kind in ("node", "edge"):
-            for record in self._records_raw(kind):
-                yield from self._record_quads(kind, record)
-
     def _apply_rdf_delta(self, base_revision, removed, changed):
         """Bring the RDF index forward by the records this write actually touched.
 
